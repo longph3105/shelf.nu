@@ -1,0 +1,65 @@
+
+> shelf@ webapp:dev /Volumes/ssd_01/01_longpham/workspace/homelab/manage/shelf.nu
+> turbo run dev --filter=@shelf/webapp
+
+• turbo 2.9.14
+
+   • Packages in scope: @shelf/webapp
+   • Running dev in 1 packages
+   • Remote caching disabled
+
+@shelf/database:build: cache hit, replaying logs 6e45e9ecd9e838bd
+@shelf/database:build: 
+@shelf/database:build: 
+@shelf/database:build: > @shelf/database@0.0.0 build /Volumes/ssd_01/01_longpham/workspace/shelf.nu/packages/database
+@shelf/database:build: > prisma generate
+@shelf/database:build: 
+@shelf/database:build: ◇ injected env (34) from ../../.env [2m// tip: ⌘ override existing { override: true }[0m
+@shelf/database:build: [2mLoaded Prisma config from prisma.config.ts.
+@shelf/database:build: [22m
+@shelf/database:build: Prisma config detected, skipping environment variable loading.
+@shelf/database:build: [2mPrisma schema loaded from prisma/schema.prisma[22m
+@shelf/database:build: @shelf/database:build: 
+@shelf/database:build: 
+@shelf/database:build: ✔ Generated [1mPrisma Client[22m (v6.19.3)[2m to ./../../node_modules/.pnpm/@prisma+client@6.19.3_prisma@6.19.3_magicast@0.3.5_typescript@6.0.3__typescript@6.0.3/node_modules/@prisma/client[22m in 228ms
+@shelf/database:build: 
+@shelf/database:build: Start by importing your Prisma Client (See: https://pris.ly/d/importing-client)
+@shelf/database:build: 
+@shelf/database:build: Tip: Interested in query caching in just a few lines of code? Try Accelerate today! https://pris.ly/tip-3-accelerate
+@shelf/database:build: 
+@shelf/webapp:dev: cache bypass, force executing 72fde379fd39472c
+@shelf/webapp:dev: 
+@shelf/webapp:dev: > @shelf/webapp@ dev /Volumes/ssd_01/01_longpham/workspace/homelab/manage/shelf.nu/apps/webapp
+@shelf/webapp:dev: > vite --host
+@shelf/webapp:dev: 
+@shelf/webapp:dev:   ⚠️  Future Flag Warning: Request handling behavior is changing in React Router v8.
+@shelf/webapp:dev:      You can use the `future.v8_passThroughRequests` flag to opt in early.
+@shelf/webapp:dev:      -> https://reactrouter.com/upgrading/future-flags#v8_passThroughRequests
+@shelf/webapp:dev:   ⚠️  Future Flag Warning: Request handling behavior is changing in React Router v8.
+@shelf/webapp:dev:      You can use the `future.v8_passThroughRequests` flag to opt in early.
+@shelf/webapp:dev:      -> https://reactrouter.com/upgrading/future-flags#v8_passThroughRequests
+@shelf/webapp:dev:   ⚠️  Future Flag Warning: Request handling behavior is changing in React Router v8.
+@shelf/webapp:dev:      You can use the `future.v8_passThroughRequests` flag to opt in early.
+@shelf/webapp:dev:      -> https://reactrouter.com/upgrading/future-flags#v8_passThroughRequests
+@shelf/webapp:dev:   ⚠️  Future Flag Warning: Request handling behavior is changing in React Router v8.
+@shelf/webapp:dev:      You can use the `future.v8_passThroughRequests` flag to opt in early.
+@shelf/webapp:dev:      -> https://reactrouter.com/upgrading/future-flags#v8_passThroughRequests
+@shelf/webapp:dev: [33mThe v8_viteEnvironmentApi is enabled.
+@shelf/webapp:dev: This is experimental and may break your build.[0m
+@shelf/webapp:dev: 
+@shelf/webapp:dev: 오후 1:46:15 [vite] (client) Re-optimizing dependencies because vite config has changed
+@shelf/webapp:dev: 
+@shelf/webapp:dev:   VITE v7.3.5  ready in 2705 ms
+@shelf/webapp:dev: 
+@shelf/webapp:dev:   ➜  Local:   https://localhost:3000/
+@shelf/webapp:dev:   ➜  Network: https://192.168.1.116:3000/
+@shelf/webapp:dev:   ➜  Network: https://192.168.1.137:3000/
+@shelf/webapp:dev: Browserslist: browsers data (caniuse-lite) is 6 months old. Please run:
+@shelf/webapp:dev:   npx update-browserslist-db@latest
+@shelf/webapp:dev:   Why you should do it regularly: https://github.com/browserslist/update-db#readme
+Shutting down Turborepo tasks...
+
+ Tasks:    1 successful, 2 total
+Cached:    1 cached, 2 total
+  Time:    7.014s 
+
