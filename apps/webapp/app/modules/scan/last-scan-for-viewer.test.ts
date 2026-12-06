@@ -55,6 +55,7 @@ function args(roles: OrganizationRoles[]) {
     userId: "user-1",
     organizationId: "org-1",
     roles,
+    workspace: null,
   };
 }
 
@@ -95,8 +96,8 @@ describe("getLastScanForViewer", () => {
 
     expect(scanFindFirst).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { assetId: "asset-1" },
-        orderBy: { createdAt: "desc" },
+        where: { assetId: "asset-1", organizationId: "org-1" },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       })
     );
     // A barcode scan has no QR; the card still names the code.
@@ -110,7 +111,9 @@ describe("getLastScanForViewer", () => {
     });
 
     expect(scanFindFirst).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { kitId: "kit-1" } })
+      expect.objectContaining({
+        where: { kitId: "kit-1", organizationId: "org-1" },
+      })
     );
   });
 
@@ -136,10 +139,11 @@ describe("getLastScanForViewer", () => {
       expect.objectContaining({
         where: {
           assetId: "asset-1",
+          organizationId: "org-1",
           latitude: { not: null },
           longitude: { not: null },
         },
-        orderBy: { createdAt: "desc" },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       })
     );
     expect(result).toMatchObject({

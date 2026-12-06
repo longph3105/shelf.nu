@@ -89,12 +89,17 @@ export const ROLE_SETS: string[][] = [
   ["UNKNOWN_ROLE"],
 ];
 
-/** The four workspace visibility toggles, all 16 combinations. */
+/**
+ * The four workspace visibility toggles, all 16 combinations. The permission
+ * switches stay off here: they widen the matrix, never reach, and
+ * `workspaceGrants` below records what they add.
+ */
 export const TOGGLE_COMBOS = Array.from({ length: 16 }, (_, i) => ({
   selfServiceCanSeeBookings: Boolean(i & 1),
   baseUserCanSeeBookings: Boolean(i & 2),
   selfServiceCanSeeCustody: Boolean(i & 4),
   baseUserCanSeeCustody: Boolean(i & 8),
+  managersCanEditAssets: false,
 }));
 
 /** Caller vs booking relationships, each isolated from the other. */
@@ -348,6 +353,37 @@ export function buildEffectiveAccessSnapshot(): Record<string, unknown> {
     ])
   );
 
+  // Workspace switches: per role set, the entity actions each switch adds to
+  // the matrix above when it is on. The matrix above is the switches-off answer.
+  snapshot.workspaceGrants = {
+    managersCanEditAssets: Object.fromEntries(
+      ROLE_SETS.map((roles) => [
+        key(roles),
+        Object.fromEntries(
+          Object.values(PermissionEntity)
+            .map((entity) => [
+              entity,
+              Object.values(PermissionAction).filter(
+                (action) =>
+                  userHasPermission({
+                    roles: roles as OrganizationRoles[],
+                    workspace: { managersCanEditAssets: true },
+                    entity,
+                    action,
+                  }) &&
+                  !userHasPermission({
+                    roles: roles as OrganizationRoles[],
+                    entity,
+                    action,
+                  })
+              ),
+            ])
+            .filter(([, added]) => added.length > 0)
+        ),
+      ])
+    ),
+  };
+
   // D-01: effective role, web server and mobile/client resolvers.
   snapshot["D-01"] = Object.fromEntries(
     ROLE_SETS.filter((r) => !r.includes("UNKNOWN_ROLE")).map((roles) => [
@@ -393,17 +429,15 @@ export function buildEffectiveAccessSnapshot(): Record<string, unknown> {
   // may grant. Role changes on existing members are B9:D-07:change-role-guard.
   snapshot["D-04:invite-guard"] = perCase(CALLER_ROLES, (caller) =>
     Object.fromEntries(
-      [...INVITABLE_ROLES]
-        .sort()
-        .map((role) => [
+      [...INVITABLE_ROLES].sort().map((role) => [
+        role,
+        canInviteRole({
+          actorOwnsWorkspace: isWorkspaceOwner([caller]),
           role,
-          canInviteRole({
-            actorOwnsWorkspace: isWorkspaceOwner([caller]),
-            role,
-          })
-            ? "allowed"
-            : "refused",
-        ])
+        })
+          ? "allowed"
+          : "refused",
+      ])
     )
   );
   snapshot["D-10:labels"] = Object.fromEntries(
@@ -555,7 +589,8 @@ export function buildEffectiveAccessSnapshot(): Record<string, unknown> {
   );
 
   // D-22: delete a booking, single roles x relationship x status
-  // (`assertCanDeleteBooking`: ownership, then the policy's drafts-only rule).
+  // (`assertCanDeleteBooking`: ownership only). The `booking:delete` gate runs
+  // before it in every route; B9:D-22:mobile-delete pins the two together.
   snapshot["D-22"] = Object.fromEntries(
     SINGLE_ROLES.map((role) => [
       role,
@@ -566,7 +601,7 @@ export function buildEffectiveAccessSnapshot(): Record<string, unknown> {
             outcome(() =>
               assertCanDeleteBooking({
                 access: accessFor([role]),
-                booking: { ...booking, status },
+                booking,
                 userId: "caller",
               })
             ),
@@ -705,9 +740,30 @@ export function buildEffectiveAccessSnapshot(): Record<string, unknown> {
     )
   );
 
+  // B9:D-15: mobile extend (bookings.extend.ts: gate booking:extend, then
+  // ownership on the context's `access`).
+  snapshot["B9:D-15:mobile-extend"] = perRoleSet((roles) =>
+    perCase(RELATIONSHIP_NAMES, (rel) =>
+      firstRefusal([
+        ["denied:gate", () => !can(roles, E.booking, A.extend)],
+        [
+          "denied:owner",
+          () =>
+            throws(() =>
+              validateBookingOwnership({
+                booking: RELATIONSHIPS[rel],
+                userId: "caller",
+                access: accessFor(roles),
+                action: "extend",
+              })
+            ),
+        ],
+      ])
+    )
+  );
+
   // B9:D-22: mobile delete (bookings.delete.ts: gate booking:delete, then
-  // `assertCanDeleteBooking` on the context's `access`: ownership first, then
-  // the policy's drafts-only rule).
+  // `assertCanDeleteBooking` on the context's `access`: ownership).
   snapshot["B9:D-22:mobile-delete"] = perRoleSet((roles) => {
     const access = accessFor(roles);
     return Object.fromEntries(
@@ -725,17 +781,6 @@ export function buildEffectiveAccessSnapshot(): Record<string, unknown> {
                     userId: "caller",
                     access,
                     action: "delete",
-                  })
-                ),
-            ],
-            [
-              "denied:status",
-              () =>
-                throws(() =>
-                  assertCanDeleteBooking({
-                    access,
-                    booking: { ...RELATIONSHIPS[rel], status },
-                    userId: "caller",
                   })
                 ),
             ],
@@ -1102,29 +1147,29 @@ export function buildEffectiveAccessSnapshot(): Record<string, unknown> {
 
   // ===================== Bookings: deletion =====================
 
-  // B9:D-22: booking Delete menu item (actions-dropdown.tsx):
-  // `!useRoleAccess().policy.bookings.deleteOnlyDrafts || isDraft`.
+  // B9:D-22: booking Delete menu item (actions-dropdown.tsx): `booking:delete`
+  // (resolveBookingActions in booking-actions.ts), whatever the status.
   snapshot["B9:D-22:web-delete-menu"] = perRoleSet((roles) => {
-    const { deleteOnlyDrafts } = accessFor(roles).policy.bookings;
-    return perCase(
-      DRAFT_OR_NOT,
-      (status) => !deleteOnlyDrafts || status === "DRAFT"
-    );
+    const canDelete = can(roles, E.booking, A.delete);
+    return perCase(DRAFT_OR_NOT, () => canDelete);
+  });
+
+  // Discard draft (booking-actions.ts `discardDraft`): offered on a DRAFT to a
+  // member holding `booking:archive` but not `booking:delete`.
+  snapshot["B9:D-22:web-discard-draft-menu"] = perRoleSet((roles) => {
+    const offered =
+      can(roles, E.booking, A.archive) && !can(roles, E.booking, A.delete);
+    return perCase(DRAFT_OR_NOT, (status) => offered && status === "DRAFT");
   });
 
   // B9:D-17/D-22: bookings bulk delete: the menu renders only when
-  // `policy.bookings.showBulkActions` (bookings._index.tsx), and its Delete is
-  // disabled by `policy.bookings.deleteOnlyDrafts && !everyBookingInDraft`
-  // (bulk-actions-dropdown.tsx).
+  // `policy.bookings.showBulkActions` (bookings._index.tsx); its Delete is
+  // then enabled for any selection (bulk-actions-dropdown.tsx).
   snapshot["B9:D-17/D-22:web-bulk-delete"] = perRoleSet((roles) => {
-    const { showBulkActions, deleteOnlyDrafts } =
-      accessFor(roles).policy.bookings;
-    return perCase(SELECTION_CASES, (selection) => {
-      if (!showBulkActions) return "no-menu";
-      const everyBookingInDraft = selection === "allDraft";
-      const deleteDisabled = deleteOnlyDrafts && !everyBookingInDraft;
-      return deleteDisabled ? "disabled" : "enabled";
-    });
+    const { showBulkActions } = accessFor(roles).policy.bookings;
+    return perCase(SELECTION_CASES, () =>
+      showBulkActions ? "enabled" : "no-menu"
+    );
   });
 
   // ===================== Custody & assets =====================
@@ -1232,6 +1277,17 @@ export function buildEffectiveAccessSnapshot(): Record<string, unknown> {
     can(roles, E.assetReminders, A.create)
   );
 
+  // Issues (problem reports): the list and the asset overview card need
+  // `problemReport:read` (routes/_layout+/issues._index.tsx loader,
+  // assets.$assetId.overview.tsx loader); "Mark resolved" and "Reopen" need
+  // `problemReport:update` (the list route's action).
+  snapshot["problem-reports:read"] = perRoleSet((roles) =>
+    can(roles, E.problemReport, A.read)
+  );
+  snapshot["problem-reports:resolve"] = perRoleSet((roles) =>
+    can(roles, E.problemReport, A.update)
+  );
+
   // ===================== Audits =====================
 
   // B9:D-42: mobile audit scope from `access.audits.seeAll`: audits.ts gates
@@ -1288,6 +1344,7 @@ export function buildEffectiveAccessSnapshot(): Record<string, unknown> {
       locations: area("locations"),
       audits: area("audits"),
       reminders: area("reminders"),
+      problemReports: area("problemReports"),
       reports: area("reports"),
       organization: team || workspaceSettings,
       team,
@@ -1505,9 +1562,9 @@ export function buildEffectiveAccessSnapshot(): Record<string, unknown> {
   // ===================== Notifications =====================
 
   // B9:D-45/D-48/D-49: Prisma audience filters, `roles: { hasSome: rolesWhere(...) }`:
-  // orgBookingBroadcasts and lowStock modules/organization/service.server.ts
-  // (getOrganizationNotificationAudience, audiences `orgBookingBroadcasts` and
-  // `inventoryAlerts`); bookingNotifyPicker modules/team-member/service.server.ts
+  // orgBookingBroadcasts, lowStock and problemReports
+  // modules/organization/service.server.ts (getOrganizationNotificationAudience,
+  // audiences `orgBookingBroadcasts`, `inventoryAlerts` and `problemReports`); bookingNotifyPicker modules/team-member/service.server.ts
   // (getTeamMembersForNotify); reminderPicker routes/api+/reminders.team-members.ts;
   // modelFiltersRecipients routes/api+/model-filters.ts (selectableRecipientsOnly).
   // The last three read `notifications.selectableAsRecipient`.
@@ -1519,6 +1576,10 @@ export function buildEffectiveAccessSnapshot(): Record<string, unknown> {
     lowStock: holdsAny(
       roles,
       rolesWhere((p) => p.notifications.inventoryAlerts)
+    ),
+    problemReports: holdsAny(
+      roles,
+      rolesWhere((p) => p.notifications.problemReports)
     ),
     bookingNotifyPicker: holdsAny(
       roles,

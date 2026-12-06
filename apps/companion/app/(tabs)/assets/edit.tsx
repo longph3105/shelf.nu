@@ -21,6 +21,7 @@ import {
   ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
+  Keyboard,
   Platform,
 } from "react-native";
 import { useRouter, useLocalSearchParams, Stack } from "expo-router";
@@ -34,11 +35,13 @@ import { createStyles } from "@/lib/create-styles";
 import { labelForRequired } from "@/lib/a11y";
 import { useEditAssetForm } from "@/hooks/use-edit-asset-form";
 import { useFormValidation } from "@/hooks/use-form-validation";
+import { markAssetChanged } from "@/lib/asset-refresh";
 import { PickerField } from "@/components/asset-edit/picker-field";
 import { TagPickerField } from "@/components/asset-edit/tag-picker-field";
 import { CustomFieldInput } from "@/components/asset-edit/custom-field-input";
 import { ValuationField } from "@/components/asset-edit/valuation-field";
 import { CharacterCount } from "@/components/shared/character-count";
+import { LinkedText } from "@/components/links/linked-text";
 import { valuationFromInput } from "@/lib/asset-valuation";
 import {
   ASSET_DESCRIPTION_MAX_LENGTH,
@@ -92,7 +95,11 @@ export default function EditAssetScreen() {
   // screen can coordinate it with the category / location dropdowns).
   const [showTagsPicker, setShowTagsPicker] = useState(false);
 
-  const { isDirty } = useFormValidation({
+  // Set once the server accepts the edit, so leaving afterwards is not
+  // treated as abandoning unsaved changes.
+  const [didSave, setDidSave] = useState(false);
+
+  useFormValidation({
     title: form.title,
     description: form.description,
     selectedCategory: form.selectedCategory,
@@ -102,6 +109,7 @@ export default function EditAssetScreen() {
     customFields: form.customFields,
     originalAsset: form.originalAsset,
     isSubmitting: form.isSubmitting,
+    didSave,
   });
 
   const descriptionChanged =
@@ -111,6 +119,17 @@ export default function EditAssetScreen() {
   // already over the limit and left untouched must not block saving the rest.
   const descriptionTooLong =
     descriptionChanged && isAssetDescriptionTooLong(form.description);
+
+  // A quantity-tracked asset placed at more than one location cannot
+  // take a single Location here: saving would collapse every placement
+  // into one. The Location field below renders read-only for it, with a
+  // pointer to Manage placements. Manual placements are the placement
+  // rows not driven by a kit (`viaKit` null).
+  const manualPlacementCount = (form.originalAsset?.placements ?? []).filter(
+    (placement) => !placement.viaKit
+  ).length;
+  const isMultiPlacedPool =
+    form.originalAsset?.type === "QUANTITY_TRACKED" && manualPlacementCount > 1;
 
   // ── Submit ──────────────────────────────────────
   const handleSubmit = async () => {
@@ -161,6 +180,9 @@ export default function EditAssetScreen() {
     }
 
     form.setIsSubmitting(true);
+    // The payload below is a snapshot of the form; the form stays locked
+    // until the request answers, so no edit can land outside it.
+    Keyboard.dismiss();
 
     // Build payload with only changed fields
     const payload: Record<string, any> = { assetId };
@@ -236,6 +258,10 @@ export default function EditAssetScreen() {
       return;
     }
 
+    setDidSave(true);
+    // The asset detail and the assets list keep data they loaded earlier;
+    // this makes them refetch when the user lands back on them.
+    markAssetChanged(assetId);
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     Alert.alert("Updated", `"${data.asset.title}" has been updated.`, [
       {
@@ -302,6 +328,9 @@ export default function EditAssetScreen() {
           style={styles.scroll}
           contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
+          // Every field (inputs, pickers, tags, custom fields) is locked
+          // while a save is in flight.
+          pointerEvents={form.isSubmitting ? "none" : "auto"}
         >
           {/* ── Title (required) ─────────────────────── */}
           <View style={styles.field}>
@@ -316,6 +345,7 @@ export default function EditAssetScreen() {
               placeholderTextColor={colors.placeholderText}
               returnKeyType="next"
               maxLength={100}
+              editable={!form.isSubmitting}
               accessibilityLabel={labelForRequired("Title")}
             />
             {form.title.length > 0 && form.title.trim().length < 2 && (
@@ -339,8 +369,8 @@ export default function EditAssetScreen() {
               placeholder="Optional description..."
               placeholderTextColor={colors.placeholderText}
               multiline
-              numberOfLines={3}
               textAlignVertical="top"
+              editable={!form.isSubmitting}
               accessibilityLabel="Description"
             />
             <CharacterCount
@@ -404,14 +434,33 @@ export default function EditAssetScreen() {
                 </Text>
               </View>
             </View>
+          ) : isMultiPlacedPool ? (
+            <View style={styles.field}>
+              <Text style={styles.label}>Location</Text>
+              <View style={styles.kitWarning}>
+                <Ionicons
+                  name="information-circle-outline"
+                  size={16}
+                  color={colors.muted}
+                />
+                <Text style={styles.kitWarningText}>
+                  This asset is placed at multiple locations, so its location
+                  cannot be changed here. Use Manage placements on the asset
+                  screen to move units between locations.
+                </Text>
+              </View>
+            </View>
           ) : (
             <PickerField
               label="Location"
               items={form.locations}
               selectedId={form.selectedLocation?.id ?? null}
+              selectedFallback={form.selectedLocation}
               onSelect={(loc) => form.setSelectedLocation(loc)}
               onClear={() => form.setSelectedLocation(null)}
               isLoading={form.isLocationsLoading}
+              notice={form.locationsNotice}
+              onRetry={form.retryLoadLocations}
               searchPlaceholder="Search locations..."
               renderItemIcon={() => (
                 <Ionicons
@@ -476,7 +525,10 @@ export default function EditAssetScreen() {
                         <Text style={styles.required}> *</Text>
                       ) : null}
                       {cf.helpText ? (
-                        <Text style={styles.helpText}> — {cf.helpText}</Text>
+                        <LinkedText
+                          text={` - ${cf.helpText}`}
+                          style={styles.helpText}
+                        />
                       ) : null}
                     </Text>
                     <CustomFieldInput
@@ -494,27 +546,19 @@ export default function EditAssetScreen() {
         {/* ── Bottom action bar ──────────────────────── */}
         <View style={styles.bottomBar}>
           <TouchableOpacity
-            style={styles.cancelButton}
+            style={[
+              styles.cancelButton,
+              form.isSubmitting && styles.submitButtonDisabled,
+            ]}
             accessibilityLabel="Cancel editing"
             accessibilityRole="button"
-            onPress={() => {
-              if (isDirty) {
-                Alert.alert(
-                  "Discard Changes?",
-                  "You have unsaved changes. Are you sure you want to go back?",
-                  [
-                    { text: "Keep Editing", style: "cancel" },
-                    {
-                      text: "Discard",
-                      style: "destructive",
-                      onPress: () => router.back(),
-                    },
-                  ]
-                );
-              } else {
-                router.back();
-              }
-            }}
+            accessibilityState={{ disabled: form.isSubmitting }}
+            // Leaving is held off while a save is in flight; a disabled
+            // button says so instead of a tap that silently does nothing.
+            disabled={form.isSubmitting}
+            // The unsaved-changes guard in useFormValidation asks before
+            // leaving a dirty form; prompting here too would ask twice.
+            onPress={() => router.back()}
           >
             <Text style={styles.cancelButtonText}>Cancel</Text>
           </TouchableOpacity>
@@ -614,7 +658,10 @@ const useStyles = createStyles((colors, shadows) => ({
     ...shadows.sm,
   },
   textArea: {
+    // Grows with the text to about ten lines, then scrolls inside. A
+    // `numberOfLines` prop would cap it at that many lines on iOS.
     minHeight: 80,
+    maxHeight: 260,
     paddingTop: 12,
   },
   errorHint: {

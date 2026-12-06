@@ -7,6 +7,8 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { URL_SHAPED_VALUE, expectValueOnlyInTag } from "@helpers/note-tags";
+
 import { db } from "~/database/db.server";
 import { assertAssetQuantityAvailable } from "~/modules/asset/availability.server";
 import { createSystemBookingNote } from "~/modules/booking-note/service.server";
@@ -23,13 +25,22 @@ import {
   setStandaloneBookedQuantity,
   type BookedQuantityChange,
 } from "./booked-quantity.server";
+import { applyRequestGrowthRule } from "./request-change.server";
 
 // @vitest-environment node
 
 /** The transaction client the service is handed; reset per test. */
 const tx = {
   bookingAsset: { findUnique: vi.fn(), update: vi.fn() },
+  // why: a changed amount moves the booking's version (`updatedAt`) first.
+  booking: { updateMany: vi.fn() },
 };
+
+// why: whether a raised amount clears an approval is decided by the
+// approval helper, which has its own suite; here only when it is asked.
+vi.mock("./request-change.server", () => ({
+  applyRequestGrowthRule: vi.fn().mockResolvedValue(false),
+}));
 
 // why: the database is the integration boundary. `$transaction` hands the
 // service a recording client so reads and writes inside it are observable.
@@ -64,6 +75,7 @@ vi.mock("~/utils/logger", () => ({ Logger: { error: vi.fn() } }));
 const SCOPE = {
   bookingId: "booking-1",
   organizationId: "org-1",
+  actorUserId: "user-1",
   window: {
     from: new Date("2026-09-10T09:00:00.000Z"),
     to: new Date("2026-09-12T17:00:00.000Z"),
@@ -128,6 +140,48 @@ describe("setStandaloneBookedQuantities", () => {
     expect(applied).toEqual([
       { assetId: "a", assetTitle: "Asset a", previousQuantity: 2, quantity: 5 },
     ]);
+    // The booking's version moves, so a pending request cannot be approved
+    // from a page that showed the old amount.
+    expect(tx.booking.updateMany).toHaveBeenCalledWith({
+      where: { id: SCOPE.bookingId, organizationId: SCOPE.organizationId },
+      data: { updatedAt: expect.any(Date) },
+    });
+  });
+
+  it("asks the approval helper when an amount is raised, never when lowered", async () => {
+    slicesHold({ "slice-a": { quantity: 2 } });
+    await setStandaloneBookedQuantities({
+      ...SCOPE,
+      changes: [change("a", 5)],
+    });
+    expect(applyRequestGrowthRule).toHaveBeenCalledWith(tx, {
+      bookingId: SCOPE.bookingId,
+      organizationId: SCOPE.organizationId,
+      actorUserId: SCOPE.actorUserId,
+    });
+
+    vi.mocked(applyRequestGrowthRule).mockClear();
+    slicesHold({ "slice-a": { quantity: 5 } });
+    await setStandaloneBookedQuantities({
+      ...SCOPE,
+      changes: [change("a", 2)],
+    });
+    expect(applyRequestGrowthRule).not.toHaveBeenCalled();
+  });
+
+  it("locks the booking before any asset, the order a check-out uses", async () => {
+    slicesHold({ "slice-a": { quantity: 2 } });
+
+    await setStandaloneBookedQuantities({
+      ...SCOPE,
+      changes: [change("a", 5)],
+    });
+
+    expect(
+      vi.mocked(tx.booking.updateMany).mock.invocationCallOrder[0]
+    ).toBeLessThan(
+      vi.mocked(lockAssetForQuantityUpdate).mock.invocationCallOrder[0]
+    );
   });
 
   it("measures against the amount read under the lock, not a caller snapshot", async () => {
@@ -325,6 +379,27 @@ describe("noteBookedQuantityChanges", () => {
     });
     expect(vi.mocked(createNotes).mock.calls[0][0].content).toContain(
       "from **2** to **5** via mobile app."
+    );
+  });
+
+  it("links a URL-shaped asset title in the booking note, never as bare text", async () => {
+    await noteBookedQuantityChanges({
+      ...base,
+      source: "web",
+      changes: [
+        {
+          assetId: "a",
+          assetTitle: URL_SHAPED_VALUE,
+          previousQuantity: 2,
+          quantity: 5,
+        },
+      ],
+    });
+
+    const { content } = vi.mocked(createSystemBookingNote).mock.calls[0][0];
+    expectValueOnlyInTag(content, URL_SHAPED_VALUE, ["link"]);
+    expect(content).toContain(
+      `{% link to="/assets/a" text="${URL_SHAPED_VALUE}" /%}`
     );
   });
 

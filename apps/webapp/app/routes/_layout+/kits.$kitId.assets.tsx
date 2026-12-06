@@ -14,7 +14,6 @@ import {
 import { AssetCodeBadge } from "~/components/assets/asset-code-badge";
 import { AssetImage } from "~/components/assets/asset-image";
 import { AssetStatusBadge } from "~/components/assets/asset-status-badge";
-import { ASSET_SORTING_OPTIONS } from "~/components/assets/assets-index/filters";
 import { ListItemTagsColumn } from "~/components/assets/assets-index/list-item-tags-column";
 import { CategoryBadge } from "~/components/assets/category-badge";
 import AssetRowActionsDropdown from "~/components/kits/asset-row-actions-dropdown";
@@ -34,6 +33,7 @@ import { useCanViewArchivedAssets } from "~/hooks/use-can-view-archived-assets";
 import { useCurrentOrganization } from "~/hooks/use-current-organization";
 import { useOrganizationRoles } from "~/hooks/use-organization-roles";
 import { resolveArchivedViewForMember } from "~/modules/asset/data.server";
+import { ASSET_SORTING_OPTIONS } from "~/modules/asset/sort-options";
 import { getPrimaryLocation, isQuantityTracked } from "~/modules/asset/utils";
 import { resolveDisplayCode } from "~/modules/barcode/display";
 import {
@@ -125,6 +125,7 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
       userId,
       organizationId,
       roles,
+      workspace: access.workspaceGrants,
       entity: PermissionEntity.kit,
       action: PermissionAction.update,
     });
@@ -211,10 +212,12 @@ export default function KitAssets() {
         })
       : null;
 
+  // Adding and removing kit assets is `kit:update` on the server
+  // (manage-assets, scan-assets, `removeAsset`), so the buttons ask the same.
   const userRoleCanManageAssets = userHasPermission({
     roles,
     entity: PermissionEntity.kit,
-    action: PermissionAction.manageAssets,
+    action: PermissionAction.update,
   });
 
   return (
@@ -397,7 +400,7 @@ function ListContent({ item }: { item: ListItemForKitPage }) {
       </Td>
 
       <Td>
-        <CategoryBadge category={category} />
+        <CategoryBadge category={category} linkToAssets />
       </Td>
 
       <Td>
@@ -414,14 +417,16 @@ function ListContent({ item }: { item: ListItemForKitPage }) {
       </Td>
       {/* Tags */}
       <Td className="text-left">
-        <ListItemTagsColumn tags={tags} />
+        <ListItemTagsColumn tags={tags} linkToAssets />
       </Td>
 
+      {/* The row menu removes the asset from the kit: `kit:update`, like the
+          `removeAsset` intent it posts to. */}
       <When
         truthy={userHasPermission({
           roles,
-          entity: PermissionEntity.asset,
-          action: PermissionAction.manageAssets,
+          entity: PermissionEntity.kit,
+          action: PermissionAction.update,
         })}
       >
         <Td className="pr-4 text-right">

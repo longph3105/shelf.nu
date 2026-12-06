@@ -54,8 +54,11 @@ type RolePolicyShape = {
     bypassTimeLimits: boolean;
     /** Which workspace explicit check-out/in switch applies; "none" = exempt or not covered. */
     explicitScanSetting: "admin" | "selfService" | "none";
-    /** Delete is limited to DRAFT bookings. */
-    deleteOnlyDrafts: boolean;
+    /**
+     * Which workspace booking-approval switch gates this role's reservations;
+     * "none" = this role's reservations are approved on the spot.
+     */
+    approvalSetting: "base" | "selfService" | "none";
     /** The booking custodian picker is fixed to the user themself. */
     custodianPicker: "anyone" | "self";
     /** The bookings-index bulk-actions menu is shown. */
@@ -99,6 +102,8 @@ type RolePolicyShape = {
     inventoryAlerts: boolean;
     /** May be picked as an extra booking-notification or reminder recipient. */
     selectableAsRecipient: boolean;
+    /** Receives the email when a member reports a problem with an asset. */
+    problemReports: boolean;
   };
   ui: {
     /** Where `/` sends the user. */
@@ -166,7 +171,7 @@ export const ROLE_POLICIES: Record<OrganizationRole, RolePolicy> = {
       partialScanAsCustodian: false,
       bypassTimeLimits: true,
       explicitScanSetting: "none",
-      deleteOnlyDrafts: false,
+      approvalSetting: "none",
       custodianPicker: "anyone",
       showBulkActions: true,
       documentsForOthers: true,
@@ -180,6 +185,7 @@ export const ROLE_POLICIES: Record<OrganizationRole, RolePolicy> = {
       manageBookingRecipients: true,
       inventoryAlerts: true,
       selectableAsRecipient: true,
+      problemReports: true,
     },
     ui: {
       landing: "/assets",
@@ -208,7 +214,7 @@ export const ROLE_POLICIES: Record<OrganizationRole, RolePolicy> = {
       partialScanAsCustodian: false,
       bypassTimeLimits: true,
       explicitScanSetting: "admin",
-      deleteOnlyDrafts: false,
+      approvalSetting: "none",
       custodianPicker: "anyone",
       showBulkActions: true,
       documentsForOthers: true,
@@ -222,6 +228,7 @@ export const ROLE_POLICIES: Record<OrganizationRole, RolePolicy> = {
       manageBookingRecipients: true,
       inventoryAlerts: true,
       selectableAsRecipient: true,
+      problemReports: true,
     },
     ui: {
       landing: "/assets",
@@ -255,7 +262,7 @@ export const ROLE_POLICIES: Record<OrganizationRole, RolePolicy> = {
       partialScanAsCustodian: false,
       bypassTimeLimits: true,
       explicitScanSetting: "admin",
-      deleteOnlyDrafts: false,
+      approvalSetting: "none",
       custodianPicker: "anyone",
       showBulkActions: true,
       documentsForOthers: true,
@@ -269,6 +276,7 @@ export const ROLE_POLICIES: Record<OrganizationRole, RolePolicy> = {
       manageBookingRecipients: true,
       inventoryAlerts: false,
       selectableAsRecipient: true,
+      problemReports: true,
     },
     ui: {
       landing: "/bookings",
@@ -299,7 +307,7 @@ export const ROLE_POLICIES: Record<OrganizationRole, RolePolicy> = {
       partialScanAsCustodian: true,
       bypassTimeLimits: false,
       explicitScanSetting: "selfService",
-      deleteOnlyDrafts: true,
+      approvalSetting: "selfService",
       custodianPicker: "self",
       showBulkActions: false,
       documentsForOthers: false,
@@ -313,6 +321,7 @@ export const ROLE_POLICIES: Record<OrganizationRole, RolePolicy> = {
       manageBookingRecipients: false,
       inventoryAlerts: false,
       selectableAsRecipient: false,
+      problemReports: false,
     },
     ui: {
       landing: "/assets",
@@ -341,7 +350,7 @@ export const ROLE_POLICIES: Record<OrganizationRole, RolePolicy> = {
       partialScanAsCustodian: false,
       bypassTimeLimits: false,
       explicitScanSetting: "none",
-      deleteOnlyDrafts: true,
+      approvalSetting: "base",
       custodianPicker: "self",
       showBulkActions: false,
       documentsForOthers: false,
@@ -355,6 +364,7 @@ export const ROLE_POLICIES: Record<OrganizationRole, RolePolicy> = {
       manageBookingRecipients: false,
       inventoryAlerts: false,
       selectableAsRecipient: false,
+      problemReports: false,
     },
     ui: {
       landing: "/assets",

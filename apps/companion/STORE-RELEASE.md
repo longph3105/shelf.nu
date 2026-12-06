@@ -9,6 +9,13 @@ instead — this document is the binary.
 - `eas whoami` returns an account with access to the Shelf project.
 - `apps/companion/google-service-account.json` exists. It is git-ignored and
   holds the Play submission key; without it the Android submit fails.
+- Push credentials are in place on EAS (APNs key, FCM V1 service account) and
+  `ios/Shelf/Shelf.entitlements` still carries `aps-environment`. See
+  [PUSH-NOTIFICATIONS.md](./PUSH-NOTIFICATIONS.md).
+- The `GOOGLE_SERVICES_JSON` file variable exists on EAS for the `production`
+  environment (`eas env:list --environment production`). `app.config.js` reads
+  it into `expo.android.googleServicesFile`; without it Android installs never
+  register for push. The file is not in git (it carries a Firebase client key).
 - Everything intended for this release is merged to `main`.
 - App Store Connect has screenshots for 13-inch iPad displays. The iOS build
   targets iPad as well as iPhone (`supportsTablet` in `app.json`), so App Store
@@ -42,6 +49,30 @@ node apps/companion/scripts/check-version-sync.mjs
 `cli.appVersionSource: "remote"` and `build.production.autoIncrement: true`, so
 EAS holds the iOS build number and the Android version code and increments them
 itself. Do not edit `CFBundleVersion` or add `android.versionCode`.
+
+### The icon font folder of the new runtime
+
+The same release PR adds the new runtime to `STORE_BUILD_ICON_FONT_FOLDERS` in
+`scripts/check-bundle-env.mjs`. A companion test requires an entry for the
+`runtimeVersion` in `app.json`, so the bump fails CI without it. The export gate
+uses the entry before every over-the-air update; see
+[Embedded assets after a store upgrade](./EAS-UPDATE.md#embedded-assets-after-a-store-upgrade).
+
+1. **In the bump PR**, run `pnpm install` on the PR's head and, from the
+   repository root, read the name of the folder the package is installed in:
+
+   ```bash
+   ls node_modules/.pnpm | grep '^@expo+vector-icons@'
+   ```
+
+   Add `"<new runtime>": "<that folder name>"`. Keep the entries of runtimes
+   that are still live in a store.
+
+2. **After the build is cut** (step 3), confirm it against the build. Download
+   the Android artifact, open `base/assets/app.manifest` inside the `.aab`, and
+   read `subdirectory` of the asset named `Ionicons`: the folder is the path
+   segment after `.pnpm/`. If it differs from the entry, correct the entry in a
+   follow-up PR before the first over-the-air update to that runtime.
 
 ## 2. Write the release notes
 

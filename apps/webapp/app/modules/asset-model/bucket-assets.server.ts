@@ -28,11 +28,13 @@ import { AssetType } from "@prisma/client";
 import type { Prisma } from "@prisma/client";
 import { data } from "react-router";
 import { db } from "~/database/db.server";
+import { lastAuditDateAccessFor } from "~/modules/asset/last-audit-date-access.server";
 import {
   bookableListScopeWhere,
   resolveBookableListScope,
 } from "~/modules/asset/list-scope.server";
 import type { BookableListScope } from "~/modules/asset/list-scope.server";
+import { custodySearchScopeFor } from "~/modules/asset/search-union.server";
 import { getAdvancedPaginatedAndFilterableAssets } from "~/modules/asset/service.server";
 import type { ArchivedFilter } from "~/modules/asset/types";
 import {
@@ -40,6 +42,7 @@ import {
   getArchivedFilterFromParams,
 } from "~/modules/asset/utils.server";
 import { getAssetIndexSettings } from "~/modules/asset-index-settings/service.server";
+import { redactTopBookingForViewer } from "~/utils/booking-visibility.server";
 import { getClientHint } from "~/utils/client-hints";
 import { redactCustodianForViewer } from "~/utils/custody-visibility.server";
 import { resolveUserFormatPrefsById } from "~/utils/date-format.server";
@@ -160,13 +163,18 @@ export async function loadAssetModelBucketAssets({
   request: Request;
 }) {
   try {
-    const { organizationId, role, canUseBarcodes, access } =
-      await requirePermission({
-        userId,
-        request,
-        entity: PermissionEntity.asset,
-        action: PermissionAction.read,
-      });
+    const {
+      organizationId,
+      role,
+      canUseBarcodes,
+      access,
+      currentOrganization,
+    } = await requirePermission({
+      userId,
+      request,
+      entity: PermissionEntity.asset,
+      action: PermissionAction.read,
+    });
 
     // A model id is request input, so prove it belongs to the caller's
     // organization before it reaches a query. A cross-org id 404s rather than
@@ -241,9 +249,19 @@ export async function loadAssetModelBucketAssets({
         settings,
         filters: stringifyFilters(forwarded),
         canUseBarcodes,
+        custodySearchScope: custodySearchScopeFor({
+          canSeeAllCustody: access.custody.seeAll,
+          userId,
+        }),
         timeZone,
         bookableScope,
         honorArchivedView,
+        // Same rule as the index loader, so a forwarded `lastAuditDate`
+        // filter is honoured only where the index itself would honour it.
+        lastAuditDateAccess: lastAuditDateAccessFor(
+          access,
+          currentOrganization
+        ),
       });
 
     // Only an empty sheet has a use for this, and only an empty sheet pays for
@@ -267,10 +285,17 @@ export async function loadAssetModelBucketAssets({
     // after the query and before the payload leaves. Without it, a restricted
     // role's "private" badge in the UI is cosmetic: the raw response already
     // carries the name and email.
-    const redactedAssets = redactCustodianForViewer(assets, {
-      canSeeAllCustody: access.custody.seeAll,
-      userId,
-    });
+    //
+    // The same applies to the biggest upcoming booking each row names for its
+    // stock verdict: it is usually someone else's, so a viewer limited to
+    // their own bookings gets the units but not the booking's id or name.
+    const redactedAssets = redactTopBookingForViewer(
+      redactCustodianForViewer(assets, {
+        canSeeAllCustody: access.custody.seeAll,
+        userId,
+      }),
+      { canSeeAllBookings: access.bookings.seeAll }
+    );
 
     return data(
       payload({

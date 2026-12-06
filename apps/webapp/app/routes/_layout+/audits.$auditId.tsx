@@ -23,9 +23,12 @@ import HorizontalTabs from "~/components/layout/horizontal-tabs";
 import { Button } from "~/components/shared/button";
 import { db } from "~/database/db.server";
 import { useOrganizationRoles } from "~/hooks/use-organization-roles";
+import { resolveAssigneeUserIds } from "~/modules/audit/assignee-form";
+import { sendAuditAssignedEmails } from "~/modules/audit/assignment-emails.server";
 import { completeAuditWithImages } from "~/modules/audit/complete-audit-with-images.server";
 import {
   getAuditSessionDetails,
+  getAuditUnitTotals,
   updateAuditSession,
   cancelAuditSession,
   archiveAuditSession,
@@ -114,18 +117,15 @@ export async function action({ context, request, params }: ActionFunctionArgs) {
           }).toJSDate()
         : null;
 
-      // Parse assignee from JSON (same pattern as create audit)
-      let assigneeUserId: string | null = null;
-      if (parsedData.assignee) {
-        try {
-          const parsed = JSON.parse(parsedData.assignee);
-          assigneeUserId = parsed.userId || null;
-        } catch {
-          assigneeUserId = parsedData.assignee || null;
-        }
-      }
+      // The edit form always renders the selector, so an empty list means
+      // "remove everyone". The singular `assignee` field is still accepted
+      // from older clients; resolveAssigneeUserIds merges it into the list.
+      const assigneeUserIds = resolveAssigneeUserIds(
+        parsedData.assignees,
+        parsedData.assignee
+      );
 
-      await updateAuditSession({
+      const { addedAssigneeIds } = await updateAuditSession({
         id: auditId,
         organizationId,
         userId,
@@ -133,8 +133,17 @@ export async function action({ context, request, params }: ActionFunctionArgs) {
           name: parsedData.name,
           description: parsedData.description || null,
           dueDate: dueDateUTC,
-          assigneeUserId,
+          assigneeUserIds,
         },
+      });
+
+      // Newly added people get the same email as on create; the editor is
+      // never emailed about their own change.
+      void sendAuditAssignedEmails({
+        auditId,
+        organizationId,
+        recipientUserIds: addedAssigneeIds.filter((id) => id !== userId),
+        hints,
       });
 
       return payload({ success: true });
@@ -265,12 +274,6 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
       request,
     });
 
-    // Calculate stats for dynamic button text
-    const scanCount = await db.auditScan.count({
-      where: { auditSessionId: auditId },
-    });
-    const hasScans = scanCount > 0;
-
     const stats = {
       expectedCount: session.expectedAssetCount,
       foundCount: session.foundAssetCount,
@@ -297,20 +300,31 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
     }
     const header = { title: `${session.name} · Overview` };
 
-    // Fetch team members for audit assignment (used in edit dialog)
-    const teamMembers = await db.teamMember.findMany({
-      where: {
-        organizationId,
-        deletedAt: null,
-        userId: { not: null }, // Only team members with user accounts
-      },
-      select: {
-        id: true,
-        name: true,
-        userId: true,
-      },
-      orderBy: { name: "asc" },
-    });
+    // Read together: the scan count (dynamic button text), the units line of
+    // the header's Complete Audit dialog (the overview reads it from here
+    // too), and the team members for the edit dialog's assignment. The edit
+    // dialog is offered only to callers who manage others' audits, so the
+    // roster is read for them alone and is an empty list for everyone else.
+    const [scanCount, unitTotals, teamMembers] = await Promise.all([
+      db.auditScan.count({ where: { auditSessionId: auditId } }),
+      getAuditUnitTotals(auditId),
+      access.policy.audits.manageOthers
+        ? db.teamMember.findMany({
+            where: {
+              organizationId,
+              deletedAt: null,
+              userId: { not: null }, // Only team members with user accounts
+            },
+            select: {
+              id: true,
+              name: true,
+              userId: true,
+            },
+            orderBy: { name: "asc" },
+          })
+        : [],
+    ]);
+    const hasScans = scanCount > 0;
 
     return data(
       payload({
@@ -320,6 +334,7 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
         canManageOthersAudits: access.policy.audits.manageOthers,
         hasScans,
         stats,
+        unitTotals,
         userId,
         teamMembers,
       })
@@ -337,6 +352,7 @@ export default function AuditDetailsPage() {
     canManageOthersAudits,
     hasScans,
     stats,
+    unitTotals,
     userId,
   } = useLoaderData<typeof loader>();
   const roles = useOrganizationRoles();
@@ -417,7 +433,11 @@ export default function AuditDetailsPage() {
             !isCancelled &&
             !isArchived &&
             canScanAndComplete && (
-              <CompleteAuditDialog auditName={session.name} stats={stats} />
+              <CompleteAuditDialog
+                auditName={session.name}
+                stats={stats}
+                units={unitTotals}
+              />
             )}
         </div>
       </Header>

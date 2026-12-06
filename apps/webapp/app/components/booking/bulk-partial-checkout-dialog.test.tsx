@@ -37,6 +37,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CheckoutSourceQuestion } from "~/modules/booking/checkout-source-location";
 import BulkPartialCheckoutDialog from "./bulk-partial-checkout-dialog";
+import { REVERT_TO_DRAFT_RESCHEDULE_HINT } from "./checkout-dialog";
+import type * as CheckoutDialogModule from "./checkout-dialog";
 
 // why: react-router hooks need a router context — stub them so we can drive
 // loader/action data per test. The dialog only reads `useLoaderData`,
@@ -62,16 +64,20 @@ vi.mock("~/components/custom-form", () => ({
 // why: the confirming branch renders CheckoutDialog, whose react-router
 // dependencies this harness does not mount. The stub renders a marker carrying
 // the unassigned units it would confirm, so a test can tell the confirming
-// branch from the plain submit button.
-vi.mock("./checkout-dialog", () => ({
+// branch from the plain submit button. The module's other exports stay real.
+vi.mock("./checkout-dialog", async (importOriginal) => ({
+  ...(await importOriginal<typeof CheckoutDialogModule>()),
   default: ({
     unassignedUnits,
+    expiredRescheduleHint,
   }: {
     unassignedUnits?: Array<{ name: string; count: number }>;
+    expiredRescheduleHint?: string;
   }) => (
     <div
       data-testid="checkout-dialog-mock"
       data-unassigned={JSON.stringify(unassignedUnits ?? [])}
+      data-expired-hint={expiredRescheduleHint ?? ""}
     />
   ),
 }));
@@ -461,21 +467,26 @@ describe("BulkPartialCheckoutDialog — QT partial top-off", () => {
 
     renderDialog();
 
-    const select = screen.getByLabelText(
-      "From location for Batteries"
-    ) as HTMLSelectElement;
-    expect(select.name).toBe("");
-    expect(select.value).toBe("loc-store");
-    expect([...select.options].map((option) => option.text)).toEqual([
-      "Store Room · 60 pcs",
-      "Studio · 40 pcs",
-    ]);
-    // Inside the dialog's form, so it posts with the check-out.
-    expect(select.form?.id).toBe("bulk-partial-checkout-form");
-    // Unchanged, it posts nothing and the server records its own default;
-    // once the operator picks, the answer is posted under the slice's key.
-    fireEvent.change(select, { target: { value: "loc-studio" } });
-    expect(select.name).toBe("sourceLocation.ba-standalone");
+    const picker = screen.getByRole("button", {
+      name: "From location for Batteries",
+    });
+    expect(picker).toHaveTextContent("Store Room · 60 pcs");
+    // Unchanged, it posts nothing and the server records its own default.
+    expect(document.querySelector('input[name^="sourceLocation."]')).toBeNull();
+
+    fireEvent.click(picker);
+    expect(
+      screen.getAllByRole("option").map((option) => option.textContent)
+    ).toEqual(["Store Room · 60 pcs", "Studio · 40 pcs"]);
+    fireEvent.click(screen.getByRole("option", { name: "Studio · 40 pcs" }));
+
+    // Once the operator picks, the answer is posted under the slice's key,
+    // inside the dialog's form so it posts with the check-out.
+    const answer = document.querySelector<HTMLInputElement>(
+      'input[name="sourceLocation.ba-standalone"]'
+    );
+    expect(answer?.value).toBe("loc-studio");
+    expect(answer?.form?.id).toBe("bulk-partial-checkout-form");
   });
 
   it("asks nothing for a pool the loader has no question for", () => {
@@ -664,6 +675,10 @@ describe("BulkPartialCheckoutDialog — items that cannot go out again", () => {
     renderDialog();
 
     expect(screen.getByTestId("checkout-dialog-mock")).toBeInTheDocument();
+    // Nothing unassigned: the header's Check out can give new dates.
+    expect(screen.getByTestId("checkout-dialog-mock").dataset.expiredHint).toBe(
+      ""
+    );
     expect(
       document.querySelector(
         'button[type="submit"][name="intent"][value="partial-checkout"]'
@@ -712,6 +727,9 @@ describe("BulkPartialCheckoutDialog — unassigned model reservations", () => {
     expect(JSON.parse(dialog.dataset.unassigned ?? "[]")).toEqual([
       { name: "Dell Latitude", count: 2 },
     ]);
+    // Its header Check out leads to the fulfil flow, which sets no new end
+    // date, so an expired prompt points at reverting to draft instead.
+    expect(dialog.dataset.expiredHint).toBe(REVERT_TO_DRAFT_RESCHEDULE_HINT);
   });
 
   it("does not ask again once the booking is underway", () => {

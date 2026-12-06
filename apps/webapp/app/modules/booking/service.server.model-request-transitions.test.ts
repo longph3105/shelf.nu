@@ -273,13 +273,13 @@ const reserveParams = {
   id: BOOKING_ID,
   name: "Reserved Booking",
   organizationId: ORG_ID,
-  custodianUserId: "user-1",
   custodianTeamMemberId: "team-1",
   from,
   to,
   description: "Reserved booking description",
   hints: hints as never,
   alertsOrgOnReservation: false,
+  actorApprovalSetting: "none" as const,
   tags: [],
 };
 
@@ -429,6 +429,38 @@ describe("checkoutBooking", () => {
     expect(tx.booking.update).toHaveBeenCalled();
     expect(firstCallOrder(assertOutstandingModelRequestsFit)).toBeLessThan(
       firstCallOrder(tx.booking.update)
+    );
+  });
+
+  it("formats a refusal for the caller and keeps other bookings unnamed by default", async () => {
+    expect.assertions(1);
+    const tx = openTx();
+    tx.booking.update.mockResolvedValue({ id: BOOKING_ID });
+
+    await checkoutBooking(checkoutParams);
+
+    expect(assertOutstandingModelRequestsFit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hints,
+        userId: "user-1",
+        revealOtherBookings: false,
+      })
+    );
+  });
+
+  it("names other bookings in a refusal for a caller who sees every booking", async () => {
+    expect.assertions(1);
+    const tx = openTx();
+    tx.booking.update.mockResolvedValue({ id: BOOKING_ID });
+
+    await checkoutBooking({ ...checkoutParams, seesAllBookings: true });
+
+    expect(assertOutstandingModelRequestsFit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hints,
+        userId: "user-1",
+        revealOtherBookings: true,
+      })
     );
   });
 

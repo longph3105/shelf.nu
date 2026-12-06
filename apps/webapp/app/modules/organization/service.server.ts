@@ -33,8 +33,9 @@ import {
 import { resolveUserDisplayName } from "~/utils/user";
 import { newOwnerEmailText, previousOwnerEmailText } from "./email";
 import { recordEvent } from "../activity-event/service.server";
-import { defaultFields } from "../asset-index-settings/helpers";
+import { defaultColumnsForWorkspace } from "../asset-index-settings/helpers";
 import { defaultUserCategories } from "../category/default-categories";
+import { pdfTemplatesForNewWorkspace } from "../pdf-template/service.server";
 import { updateUserTierId } from "../tier/service.server";
 import { USER_NAME_SELECT } from "../user/fields";
 import { lockMembership } from "../user/membership-lock.server";
@@ -244,7 +245,8 @@ export async function createOrganization({
       assetIndexSettings: {
         create: {
           mode: AssetIndexMode.ADVANCED,
-          columns: defaultFields,
+          // A new workspace has no assets yet, so no quantity-tracked ones.
+          columns: defaultColumnsForWorkspace({ hasQuantityAssets: false }),
           user: {
             connect: {
               id: userId,
@@ -265,6 +267,8 @@ export async function createOrganization({
           bufferStartTime: 0,
         },
       },
+
+      ...pdfTemplatesForNewWorkspace(),
     } satisfies Prisma.OrganizationCreateInput;
 
     const org = await db.organization.create({ data });
@@ -487,6 +491,7 @@ const ORGANIZATION_SELECT_FIELDS = {
   selfServiceCanSeeBookings: true,
   baseUserCanSeeCustody: true,
   baseUserCanSeeBookings: true,
+  managersCanEditAssets: true,
   barcodesEnabled: true,
   usedBarcodeTrial: true,
   auditsEnabled: true,
@@ -560,7 +565,10 @@ export async function getUserOrganizations({ userId }: { userId: string }) {
 }
 
 /** A workspace-wide notification audience, named after its policy field. */
-export type NotificationAudience = "orgBookingBroadcasts" | "inventoryAlerts";
+export type NotificationAudience =
+  | "orgBookingBroadcasts"
+  | "inventoryAlerts"
+  | "problemReports";
 
 /**
  * The users of an organization who receive one kind of workspace-wide
@@ -574,7 +582,8 @@ export type NotificationAudience = "orgBookingBroadcasts" | "inventoryAlerts";
  *
  * @param args.organizationId - The organization
  * @param args.audience - `orgBookingBroadcasts` (new-reservation "pickup"
- *   alerts) or `inventoryAlerts` (low stock)
+ *   alerts), `inventoryAlerts` (low stock) or `problemReports` (a member
+ *   reported a problem with an asset)
  * @returns The audience's users
  * @throws {ShelfError} when the query fails
  */
@@ -842,6 +851,28 @@ export function updateOrganizationPermissions({
     data: {
       ...configuration,
     },
+  });
+}
+
+/**
+ * Saves the owner-only `managersCanEditAssets` switch. Callers assert the
+ * caller owns the workspace first (`assertIsOrganizationOwner`).
+ *
+ * @param args.id - The workspace
+ * @param args.managersCanEditAssets - The new value
+ * @returns The updated organization's id and switch
+ */
+export function updateOrganizationManagersCanEditAssets({
+  id,
+  managersCanEditAssets,
+}: {
+  id: Organization["id"];
+  managersCanEditAssets: boolean;
+}) {
+  return db.organization.update({
+    where: { id },
+    data: { managersCanEditAssets },
+    select: { id: true, managersCanEditAssets: true },
   });
 }
 

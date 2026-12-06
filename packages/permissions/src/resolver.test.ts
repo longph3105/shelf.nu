@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import { Role2PermissionMap } from "./matrix";
+import type { OrganizationRole } from "./roles";
 import { roleHasPermission } from "./resolver";
 import { PermissionAction, PermissionEntity } from "./vocabulary";
 
@@ -81,6 +82,30 @@ describe("roleHasPermission — ADMIN/OWNER short-circuit", () => {
 });
 
 describe("roleHasPermission — matrix lookup", () => {
+  for (const role of ["BASE", "SELF_SERVICE"] as const) {
+    test(`denies ${role} booking delete and grants booking archive`, () => {
+      // These members keep their list tidy by archiving (and discarding
+      // drafts); deleting would erase workspace booking history that admins
+      // and owners rely on.
+      assert.equal(
+        roleHasPermission({
+          roles: [role],
+          entity: PermissionEntity.booking,
+          action: PermissionAction.delete,
+        }),
+        false
+      );
+      assert.equal(
+        roleHasPermission({
+          roles: [role],
+          entity: PermissionEntity.booking,
+          action: PermissionAction.archive,
+        }),
+        true
+      );
+    });
+  }
+
   test("denies BASE an asset create and grants an asset read", () => {
     assert.equal(
       roleHasPermission({
@@ -294,8 +319,24 @@ describe("MANAGER matrix row", () => {
       "cancel",
       "extend",
       "export",
+      "approve",
     ]) {
       assert.equal(can("booking", action), true, action);
+    }
+  });
+
+  test("decides booking requests; the requesting roles cannot", () => {
+    assert.equal(can("booking", "approve"), true);
+    for (const role of ["SELF_SERVICE", "BASE"]) {
+      assert.equal(
+        roleHasPermission({
+          roles: [role as OrganizationRole],
+          entity: "booking" as PermissionEntity,
+          action: "approve" as PermissionAction,
+        }),
+        false,
+        role
+      );
     }
   });
 
@@ -345,6 +386,67 @@ describe("MANAGER matrix row", () => {
       "teamMemberNote",
     ]) {
       assert.equal(can(entity, "read"), false, entity);
+    }
+  });
+});
+
+describe("roleHasPermission: problem reports", () => {
+  test("every role may report an issue, without the general note grant", () => {
+    const roles: OrganizationRole[] = [
+      "OWNER",
+      "ADMIN",
+      "MANAGER",
+      "SELF_SERVICE",
+      "BASE",
+    ];
+    for (const role of roles) {
+      assert.equal(
+        roleHasPermission({
+          roles: [role],
+          entity: PermissionEntity.problemReport,
+          action: PermissionAction.create,
+        }),
+        true,
+        role
+      );
+    }
+    for (const role of ["SELF_SERVICE", "BASE"] as const) {
+      assert.equal(
+        roleHasPermission({
+          roles: [role],
+          entity: PermissionEntity.note,
+          action: PermissionAction.create,
+        }),
+        false,
+        role
+      );
+    }
+  });
+
+  test("only the roles that are emailed a report may read and resolve reports", () => {
+    for (const action of [PermissionAction.read, PermissionAction.update]) {
+      for (const role of ["OWNER", "ADMIN", "MANAGER"] as const) {
+        assert.equal(
+          roleHasPermission({
+            roles: [role],
+            entity: PermissionEntity.problemReport,
+            action,
+          }),
+          true,
+          `${role} ${action}`
+        );
+      }
+      for (const role of ["SELF_SERVICE", "BASE"] as const) {
+        assert.equal(
+          roleHasPermission({
+            roles: [role],
+            entity: PermissionEntity.problemReport,
+            action,
+          }),
+          false,
+          `${role} ${action}`
+        );
+      }
     }
   });
 });

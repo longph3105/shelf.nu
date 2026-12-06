@@ -1,6 +1,5 @@
-import { useState } from "react";
-import type { RenderableTreeNode } from "@markdoc/markdoc";
-import { AssetStatus, CustomFieldType } from "@prisma/client";
+import { AssetStatus } from "@prisma/client";
+import { BookingStatus } from "@prisma/client";
 import type {
   MetaFunction,
   ActionFunctionArgs,
@@ -10,7 +9,15 @@ import { data, useFetcher, useLoaderData } from "react-router";
 import { useZorm } from "react-zorm";
 import { z } from "zod";
 import { CustodyCard } from "~/components/assets/asset-custody-card";
+import {
+  AssetLastAuditCard,
+  LAST_AUDIT_CARD_RECENT_LIMIT,
+} from "~/components/assets/asset-last-audit-card";
+import { CustomFieldsCard } from "~/components/assets/asset-overview-custom-fields";
+import { AssetProblemReportsCard } from "~/components/assets/asset-problem-reports-card";
 import { AssetReminderCards } from "~/components/assets/asset-reminder-cards";
+import { AssetsFilterLink } from "~/components/assets/assets-filter-link";
+import { CategoryBadge } from "~/components/assets/category-badge";
 import { MoveUnitsDialog } from "~/components/assets/move-units-dialog";
 import { QuantityCustodyList } from "~/components/assets/quantity-custody-list";
 import { QuantityOverviewCard } from "~/components/assets/quantity-overview-card";
@@ -23,19 +30,16 @@ import { Switch } from "~/components/forms/switch";
 import Icon from "~/components/icons/icon";
 import ContextualModal from "~/components/layout/contextual-modal";
 import type { HeaderData } from "~/components/layout/header/types";
+import { TextWithLinkChips } from "~/components/links/text-with-link-chips";
 import { LocationBadge } from "~/components/location/location-badge";
 import { LocationSelect } from "~/components/location/location-select";
 import { ScanDetails } from "~/components/location/scan-details";
-import { MarkdownViewer } from "~/components/markdown/markdown-viewer";
-import { Badge } from "~/components/shared/badge";
 import { Button } from "~/components/shared/button";
 import { Card } from "~/components/shared/card";
 import { DateS } from "~/components/shared/date";
-import { DateTimePicker } from "~/components/shared/date-time-picker";
 import { InfoTooltip } from "~/components/shared/info-tooltip";
 import { InlineEditableField } from "~/components/shared/inline-editable-field";
 import { Tag } from "~/components/shared/tag";
-import TextualDivider from "~/components/shared/textual-divider";
 import {
   Tooltip,
   TooltipContent,
@@ -45,16 +49,17 @@ import {
 import When from "~/components/when/when";
 import { db } from "~/database/db.server";
 import { useAssetCustodySources } from "~/hooks/use-asset-custody-sources";
-import { useDateFormatter } from "~/hooks/use-date-formatter";
 import { useOrganizationRoles } from "~/hooks/use-organization-roles";
 import { usePosition } from "~/hooks/use-position";
 import { useRoleAccess } from "~/hooks/use-role-access";
 import { getAssetAvailability } from "~/modules/asset/availability.server";
 import { getAssetOverviewFields } from "~/modules/asset/fields";
+import { lastAuditDateAccessFor } from "~/modules/asset/last-audit-date-access.server";
 import {
   MOVE_UNITS_INTENT_FIELD,
   type MoveAxis,
 } from "~/modules/asset/move-units.types";
+import { resolveOverCommitment } from "~/modules/asset/over-commitment";
 import {
   buildQuantityData,
   type QuantityData,
@@ -77,31 +82,32 @@ import {
   isQuantityTracked,
 } from "~/modules/asset/utils";
 import { getRemindersForOverviewPage } from "~/modules/asset-reminder/service.server";
+import { getAssetAuditHistory } from "~/modules/audit/asset-audit-history.server";
 import { getCustodyCardHolderUserId } from "~/modules/custody/utils";
 import { getActiveCustomFields } from "~/modules/custom-field/service.server";
 import { moveAssetKitUnits } from "~/modules/kit/service.server";
+import { getLinkTitles } from "~/modules/link-preview/service.server";
+import { getOpenProblemReportsForAsset } from "~/modules/problem-report/list.server";
 import { generateQrObj } from "~/modules/qr/utils.server";
 import { getLastScanForViewer } from "~/modules/scan/service.server";
 import { getTeamMembersForQuantityCustody } from "~/modules/team-member/service.server";
 import { appendToMetaTitle } from "~/utils/append-to-meta-title";
 import { assetDescriptionSchema } from "~/utils/asset-description";
 import { formatAssetValueWithBreakdown } from "~/utils/asset-value";
+import { canSeeBooking } from "~/utils/booking-authorization.server";
 import { checkExhaustiveSwitch } from "~/utils/check-exhaustive-switch";
 import { getClientHint } from "~/utils/client-hints";
 import { ASSET_DESCRIPTION_MAX_LENGTH } from "~/utils/constants";
 import { formatCurrency } from "~/utils/currency";
 import { redactCustodianForViewer } from "~/utils/custody-visibility.server";
-import { buildCustomFieldLinkHref } from "~/utils/custom-field-link";
 import {
   buildAssetOverviewCustomFields,
   buildCustomFieldValue,
-  getCustomFieldDisplayValue,
 } from "~/utils/custom-fields";
 import { sendNotification } from "~/utils/emitter/send-notification.server";
 import { makeShelfError, ShelfError } from "~/utils/error";
 import { isFormProcessing } from "~/utils/form";
 import { error, getParams, payload, parseData } from "~/utils/http.server";
-import { isLink } from "~/utils/misc";
 import {
   userCanViewSpecificCustody,
   userHasCustodyViewPermission,
@@ -114,7 +120,6 @@ import { userHasPermission } from "~/utils/permissions/permission.validator.clie
 import { hasPermission } from "~/utils/permissions/permission.validator.server";
 import { useBarcodePermissions } from "~/utils/permissions/use-barcode-permissions";
 import { requirePermission } from "~/utils/roles.server";
-import { tw } from "~/utils/tw";
 
 type AssetWithOptionalBarcodes = ReturnType<
   typeof useLoaderData<typeof loader>
@@ -133,7 +138,7 @@ export const AvailabilityForBookingFormSchema = z.object({
   availableToBook: z
     .string()
     .transform((val) => val === "on")
-    .default("false"),
+    .default(false),
 });
 
 export async function loader({ context, request, params }: LoaderFunctionArgs) {
@@ -188,13 +193,31 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
      * `<ScanDetails>` behind the same check, but a client-side check only
      * hides the data — BASE and SELF_SERVICE hold `scan: []` and were still
      * receiving all of it in the page payload.
+     *
+     * Read alongside it: the "Last audit" card's history. Gated server-side by
+     * the same rule as the "Last audit date" column: only callers who see
+     * every audit, in a workspace with the audits add-on, receive it. Everyone
+     * else gets null and no card, so no audit dates reach roles whose audits
+     * are assignment-scoped.
      */
-    const lastScan = await getLastScanForViewer({
-      target: { assetId: asset.id },
-      userId,
-      organizationId,
-      roles,
-    });
+    const canSeeAuditHistory =
+      lastAuditDateAccessFor(access, currentOrganization) === "available";
+    const [lastScan, auditHistory] = await Promise.all([
+      getLastScanForViewer({
+        target: { assetId: asset.id },
+        userId,
+        organizationId,
+        roles,
+        workspace: access.workspaceGrants,
+      }),
+      canSeeAuditHistory
+        ? getAssetAuditHistory({
+            assetId: asset.id,
+            organizationId,
+            limit: LAST_AUDIT_CARD_RECENT_LIMIT,
+          })
+        : null,
+    ]);
 
     const qrObj = await generateQrObj({
       assetId: asset.id,
@@ -214,14 +237,38 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
       userId,
       organizationId,
       roles,
+      workspace: access.workspaceGrants,
       entity: PermissionEntity.asset,
       action: PermissionAction.update,
     });
 
-    const reminders = await getRemindersForOverviewPage({
-      assetId: id,
+    /**
+     * The asset's open problem reports, for members who may read reports.
+     * Checked here, on the server: `asset: read` opens this page for every
+     * role, and the report text must not ride along in the payload for a
+     * member the card is hidden from. `null` means "may not read"; the card
+     * renders nothing for it.
+     */
+    const canReadProblemReports = await hasPermission({
+      userId,
       organizationId,
+      roles,
+      workspace: access.workspaceGrants,
+      entity: PermissionEntity.problemReport,
+      action: PermissionAction.read,
     });
+    const [openProblemReports, reminders] = await Promise.all([
+      canReadProblemReports
+        ? getOpenProblemReportsForAsset({
+            assetId: asset.id,
+            organizationId,
+          })
+        : null,
+      getRemindersForOverviewPage({
+        assetId: id,
+        organizationId,
+      }),
+    ]);
     /**
      * Compute quantity availability for QUANTITY_TRACKED assets via the
      * shared `getAssetAvailability` primitive, called with NO `window` —
@@ -234,6 +281,9 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
      * (`reservedTotal`), just no longer baked into the headline.
      */
     let quantityData: QuantityData | null = null;
+    let overCommitmentReads: Awaited<
+      ReturnType<typeof loadOverCommitmentReads>
+    > | null = null;
 
     if (isQuantityTracked(asset)) {
       // Sum each location's slice — the asset's pool that has a physical
@@ -258,10 +308,16 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
         0
       );
 
-      const availability = await getAssetAvailability({
-        assetId: asset.id,
-        organizationId,
-      });
+      // Run together: both availability reads and the booking lookup are
+      // independent, and each walks the asset's active bookings.
+      const [availability, overCommitment] = await Promise.all([
+        getAssetAvailability({
+          assetId: asset.id,
+          organizationId,
+        }),
+        loadOverCommitmentReads(asset.id, organizationId),
+      ]);
+      overCommitmentReads = overCommitment;
 
       quantityData = buildQuantityData({
         availability,
@@ -286,6 +342,79 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
     // `bookingAssets` is already the asset's current booking: the query keeps
     // only the slice that is out (`CURRENT_BOOKING_SLICE_FILTER`), so the first
     // row is the one the page shows. Nothing further is derived from it here.
+
+    /**
+     * Is this pool promised beyond its size at any point ahead, and which
+     * upcoming booking asks for the most units?
+     *
+     * `asset.bookingAssets` cannot answer it: `getAssetOverviewFields` filters
+     * that relation to ONGOING/OVERDUE, so no upcoming booking is ever in it.
+     * The peak comes from the same primitive the booking engine consults,
+     * windowed from now onwards so it is the future peak, not a sum.
+     *
+     * The booking is ONE grouped row, never a list: an asset can carry
+     * hundreds of future bookings and this page must not pay for all of them
+     * to name one. Standalone slices only, a kit's slices are its `inKits`
+     * units, and the primitive excludes them for the same reason. The figure
+     * is the booked quantity of the largest upcoming RESERVED booking, which
+     * the page names as the biggest upcoming booking, not as part of the peak.
+     */
+    const [availabilityAhead, topReservedBooking] = overCommitmentReads ?? [
+      null,
+      null,
+    ];
+
+    /**
+     * The shortfall first, without a booking: the booking's name is read only
+     * for a pool that is actually over-committed, since nothing shows it
+     * otherwise.
+     */
+    const shortfall = availabilityAhead
+      ? resolveOverCommitment({
+          total: availabilityAhead.total,
+          inCustody: availabilityAhead.inCustody,
+          inKits: availabilityAhead.inKits,
+          peakBooked: availabilityAhead.reserved,
+          topBooking: null,
+        })
+      : null;
+
+    /**
+     * The booking is named and linked only for a viewer who may open it, by
+     * the same `canSeeBooking` rule the booking page enforces. Anyone else
+     * still reads the shortfall, without a name or a link that would 403.
+     */
+    const topReservedBookingRow =
+      shortfall && topReservedBooking
+        ? await db.booking.findFirst({
+            where: { id: topReservedBooking.bookingId, organizationId },
+            select: {
+              name: true,
+              custodianUserId: true,
+              custodianTeamMember: { select: { userId: true } },
+            },
+          })
+        : null;
+
+    const overCommitment =
+      shortfall &&
+      topReservedBooking &&
+      topReservedBookingRow &&
+      canSeeBooking({
+        access,
+        booking: topReservedBookingRow,
+        userId,
+      })
+        ? {
+            ...shortfall,
+            booking: {
+              id: topReservedBooking.bookingId,
+              name: topReservedBookingRow.name,
+              units: topReservedBooking._sum.quantity ?? 0,
+            },
+          }
+        : shortfall;
+
     /** We only need customField with same category of asset or without any category */
     const customFields = asset.categoryId
       ? asset.customFields.filter(
@@ -298,33 +427,42 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
       : asset.customFields;
 
     /**
-     * Editor data is only needed for users who can update the asset. View-only
-     * users see static display rows and never enter edit mode, so we skip the
-     * categories/locations/custom-fields-definitions queries entirely. We also
-     * skip tags — they are read-only on the overview page in this iteration.
+     * Read together, neither depending on the other:
+     * - `linkTitles`: the titles of the links among the values shown and in
+     *   the description, for their chips. Never throws.
+     * - Editor data, only for users who can update the asset. View-only users
+     *   see static display rows and never enter edit mode, so the
+     *   categories and locations are skipped for them. Tags are read-only on
+     *   the overview page, so they are skipped for everyone.
      */
-    const [allCustomFieldDefs, categoriesData, locationsData] = canEditAsset
-      ? await Promise.all([
-          getActiveCustomFields({
-            organizationId,
-            category: asset.categoryId,
-          }),
-          getCategoriesForCreateAndEdit({
-            request,
-            organizationId,
-            defaultCategory: asset.categoryId,
-          }),
-          getLocationsForCreateAndEdit({
-            request,
-            organizationId,
-            defaultLocation: getPrimaryLocation(asset)?.id ?? undefined,
-          }),
-        ])
-      : [
-          [],
-          { categories: [], totalCategories: 0 },
-          { locations: [], totalLocations: 0 },
-        ];
+    const [linkTitles, allCustomFieldDefs, categoriesData, locationsData] =
+      await Promise.all([
+        getLinkTitles({
+          organizationId,
+          values: customFields,
+          texts: asset.description ? [asset.description] : [],
+        }),
+        canEditAsset
+          ? getActiveCustomFields({
+              organizationId,
+              category: asset.categoryId,
+            })
+          : [],
+        canEditAsset
+          ? getCategoriesForCreateAndEdit({
+              request,
+              organizationId,
+              defaultCategory: asset.categoryId,
+            })
+          : { categories: [], totalCategories: 0 },
+        canEditAsset
+          ? getLocationsForCreateAndEdit({
+              request,
+              organizationId,
+              defaultLocation: getPrimaryLocation(asset)?.id ?? undefined,
+            })
+          : { locations: [], totalLocations: 0 },
+      ]);
 
     const { categories, totalCategories } = categoriesData;
     const { locations, totalLocations } = locationsData;
@@ -409,12 +547,15 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
       currentOrganization,
       userId,
       lastScan,
+      auditHistory,
       header,
       locale,
       timeZone,
       qrObj,
       reminders,
+      openProblemReports,
       quantityData,
+      overCommitment,
       teamMembers,
       totalTeamMembers,
       categories,
@@ -422,6 +563,7 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
       locations,
       totalLocations,
       allCustomFieldDefs,
+      linkTitles,
       moveDestinations,
       unplacedQuantity,
       otherCustodyHolders,
@@ -431,6 +573,44 @@ export async function loader({ context, request, params }: LoaderFunctionArgs) {
     throw data(error(reason), { status: reason.status });
   }
 }
+
+/**
+ * The reads behind the over-commitment notice: the pool's availability from
+ * now on, and the largest upcoming RESERVED booking's standalone units. See
+ * the note where the loader uses them.
+ */
+function loadOverCommitmentReads(assetId: string, organizationId: string) {
+  return Promise.all([
+    getAssetAvailability({
+      assetId,
+      organizationId,
+      window: { from: new Date(), to: AVAILABILITY_HORIZON },
+    }),
+    db.bookingAsset
+      .groupBy({
+        by: ["bookingId"],
+        where: {
+          assetId,
+          assetKitId: null,
+          booking: {
+            status: BookingStatus.RESERVED,
+            to: { gt: new Date() },
+          },
+        },
+        _sum: { quantity: true },
+        orderBy: { _sum: { quantity: "desc" } },
+        take: 1,
+      })
+      .then((rows) => rows[0] ?? null),
+  ]);
+}
+
+/**
+ * "From now on" for the over-commitment peak. A window end the booking
+ * engine's filter can hold: Prisma refuses to serialise the package's
+ * `FAR_FUTURE_SENTINEL` (the JS max date) as a DateTime argument.
+ */
+const AVAILABILITY_HORIZON = new Date("9999-12-31T00:00:00.000Z");
 
 export const meta: MetaFunction<typeof loader> = ({ data }) => [
   { title: data ? appendToMetaTitle(data.header.title) : "" },
@@ -489,6 +669,7 @@ export async function action({ context, request, params }: ActionFunctionArgs) {
         id,
         organizationId,
         availableToBook,
+        userId,
       });
 
       sendNotification({
@@ -779,15 +960,17 @@ export default function AssetOverview() {
     locale,
     qrObj,
     lastScan,
+    auditHistory,
     currentOrganization,
     userId,
     quantityData,
+    overCommitment,
     allCustomFieldDefs,
+    linkTitles,
     moveDestinations,
     unplacedQuantity,
     otherCustodyHolders,
   } = useLoaderData<typeof loader>();
-  const { prefs } = useDateFormatter();
   /**
    * The pool's sources from the asset detail loader, shared with the header
    * actions menu so every Assign / Adjust dialog shows the same numbers.
@@ -814,16 +997,15 @@ export default function AssetOverview() {
       : undefined;
 
   /**
-   * Build ONE unified list of ALL custom fields, sorted alphabetically.
-   * Each entry pairs the field definition with its stored value (or null
-   * if not set). This keeps fields in a stable position regardless of
-   * whether they have values — no jumping when a user adds or clears data.
+   * The custom field rows, sorted by name. Each row pairs a definition with
+   * its stored value (or null if not set), so fields keep their place whether
+   * or not they have values.
    *
    * The asset's own values are the primary source: `allCustomFieldDefs` is
-   * loaded ONLY for users who can update the asset, so building the list from
-   * it alone hid every custom field from BASE and SELF_SERVICE users.
+   * loaded ONLY for users who can update the asset, so a list built from it
+   * alone would show nothing to members without that grant.
    */
-  const allCustomFields = buildAssetOverviewCustomFields({
+  const customFieldRows = buildAssetOverviewCustomFields({
     storedValues: asset?.customFields ?? [],
     editableDefinitions: allCustomFieldDefs ?? [],
   });
@@ -876,7 +1058,7 @@ export default function AssetOverview() {
           <Card className="my-3 max-w-full px-[-4] py-[-5] md:border">
             <ul className="item-information">
               <li className="w-full border-b-[1.1px] border-b-gray-100 p-4 last:border-b-0 md:flex">
-                <span className="w-1/4 text-[14px] font-medium text-gray-900">
+                <span className="w-1/4 text-[14px] font-medium text-gray-900 md:min-w-min md:pr-4">
                   ID
                 </span>
                 <div className="mt-1 w-3/5 text-gray-600 md:mt-0">
@@ -885,7 +1067,7 @@ export default function AssetOverview() {
               </li>
               {asset?.sequentialId ? (
                 <li className="w-full border-b-[1.1px] border-b-gray-100 p-4 last:border-b-0 md:flex">
-                  <span className="w-1/4 text-[14px] font-medium text-gray-900">
+                  <span className="w-1/4 text-[14px] font-medium text-gray-900 md:min-w-min md:pr-4">
                     Asset ID
                   </span>
                   <div className="mt-1 w-3/5 text-gray-600 md:mt-0">
@@ -895,7 +1077,7 @@ export default function AssetOverview() {
               ) : null}
               {asset?.qrCodes?.[0] ? (
                 <li className="w-full border-b-[1.1px] border-b-gray-100 p-4 last:border-b-0 md:flex">
-                  <span className="w-1/4 text-[14px] font-medium text-gray-900">
+                  <span className="w-1/4 text-[14px] font-medium text-gray-900 md:min-w-min md:pr-4">
                     Shelf QR ID
                   </span>
                   <div className="mt-1 w-3/5 text-gray-600 md:mt-0">
@@ -904,7 +1086,7 @@ export default function AssetOverview() {
                 </li>
               ) : null}
               <li className="w-full border-b-[1.1px] border-b-gray-100 p-4 last:border-b-0 md:flex">
-                <span className="w-1/4 text-[14px] font-medium text-gray-900">
+                <span className="w-1/4 text-[14px] font-medium text-gray-900 md:min-w-min md:pr-4">
                   Created
                 </span>
                 <div className="mt-1 w-3/5 text-gray-600 md:mt-0">
@@ -917,12 +1099,7 @@ export default function AssetOverview() {
                 label="Category"
                 canEdit={canEditAsset}
                 renderDisplay={() => (
-                  <Badge
-                    color={asset.category?.color ?? "#808080"}
-                    withDot={false}
-                  >
-                    {asset.category?.name ?? "Uncategorized"}
-                  </Badge>
+                  <CategoryBadge category={asset.category} linkToAssets />
                 )}
                 renderEditor={() => (
                   <DynamicSelect
@@ -952,7 +1129,7 @@ export default function AssetOverview() {
                  * pivot row max, the inline `LocationSelect` is fine).
                  */
                 <li className="group/field w-full border-b-[1.1px] border-b-gray-100 p-4 last:border-b-0 md:flex">
-                  <span className="w-1/4 text-[14px] font-medium text-gray-900">
+                  <span className="w-1/4 text-[14px] font-medium text-gray-900 md:min-w-min md:pr-4">
                     Location
                   </span>
                   <div className="relative mt-1 flex items-start gap-2 md:mt-0 md:w-3/5">
@@ -1081,7 +1258,14 @@ export default function AssetOverview() {
                 isEmpty={!asset.description}
                 renderDisplay={() => (
                   <div className="whitespace-pre-wrap text-gray-600">
-                    {asset.description || "No description"}
+                    {asset.description ? (
+                      <TextWithLinkChips
+                        text={asset.description}
+                        titles={linkTitles}
+                      />
+                    ) : (
+                      "No description"
+                    )}
                   </div>
                 )}
                 renderEditor={() => (
@@ -1103,21 +1287,26 @@ export default function AssetOverview() {
                   follow-up PR (TagsAutocomplete needs a multi-select
                   DynamicSelect variant for compact inline contexts). */}
               <li className="w-full border-b-[1.1px] border-b-gray-100 p-4 last:border-b-0 md:flex">
-                <span className="w-1/4 text-[14px] font-medium text-gray-900">
+                <span className="w-1/4 text-[14px] font-medium text-gray-900 md:min-w-min md:pr-4">
                   Tags
                 </span>
                 <div className="mt-1 text-gray-600 md:mt-0 md:w-3/5">
                   {asset.tags?.length > 0 ? (
                     <div className="-ml-2">
                       {asset.tags.map((tag) => (
-                        <Tag
+                        <AssetsFilterLink
                           key={tag.id}
-                          className="ml-2"
-                          color={tag.color ?? undefined}
-                          withDot={false}
+                          filter={{ tag: tag.id }}
+                          title={`View assets tagged ${tag.name}`}
                         >
-                          {tag.name}
-                        </Tag>
+                          <Tag
+                            className="ml-2"
+                            color={tag.color ?? undefined}
+                            withDot={false}
+                          >
+                            {tag.name}
+                          </Tag>
+                        </AssetsFilterLink>
                       ))}
                     </div>
                   ) : (
@@ -1184,7 +1373,7 @@ export default function AssetOverview() {
                     });
                     return (
                       <li className="w-full border-b-[1.1px] border-b-gray-100 p-4 last:border-b-0 md:flex">
-                        <span className="w-1/4 text-[14px] font-medium text-gray-900">
+                        <span className="w-1/4 text-[14px] font-medium text-gray-900 md:min-w-min md:pr-4">
                           Total value
                         </span>
                         <div className="mt-1 text-gray-600 md:mt-0 md:w-3/5">
@@ -1203,7 +1392,7 @@ export default function AssetOverview() {
 
               {asset?.assetModel ? (
                 <li className="w-full border-b-[1.1px] border-b-gray-100 p-4 last:border-b-0 md:flex">
-                  <span className="w-1/4 text-[14px] font-medium text-gray-900">
+                  <span className="w-1/4 text-[14px] font-medium text-gray-900 md:min-w-min md:pr-4">
                     Asset Model
                   </span>
                   <div className="mt-1 text-gray-600 md:mt-0 md:w-3/5">
@@ -1309,177 +1498,13 @@ export default function AssetOverview() {
             </ul>
           </Card>
 
-          {/* Custom fields — one unified alphabetically-sorted list */}
-          {allCustomFields.some((cf) => cf.storedValue) ||
-          (canEditAsset && allCustomFields.length > 0) ? (
-            <>
-              <TextualDivider
-                text="Custom fields"
-                className="mb-8 pt-3 lg:hidden"
-              />
-              <Card className="my-3 px-[-4] py-[-5] md:border">
-                <ul className="item-information">
-                  {allCustomFields.map(({ def, storedValue, isEditable }) => {
-                    const hasValue = !!storedValue;
-                    /**
-                     * A field the action would refuse to write (its definition
-                     * is outside the asset's category scope) stays visible but
-                     * read-only — offering an editor there would dead-end on a
-                     * 400.
-                     */
-                    const canEditField = canEditAsset && isEditable;
-                    const fieldValue = hasValue
-                      ? (storedValue.value as unknown as ShelfAssetCustomFieldValueType["value"])
-                      : null;
-                    const rawValue =
-                      fieldValue?.raw !== undefined
-                        ? String(fieldValue.raw)
-                        : "";
-                    const customFieldDisplayValue = hasValue
-                      ? getCustomFieldDisplayValue(fieldValue!, prefs)
-                      : null;
-
-                    /* Hide "Not set" rows from users who can't fill them in */
-                    if (!hasValue && !canEditField) return null;
-
-                    return (
-                      <InlineEditableField
-                        key={def.id}
-                        fieldName={`customField-${def.id}`}
-                        formFieldName="customField"
-                        label={def.name}
-                        canEdit={canEditField}
-                        extraHiddenInputs={{
-                          customFieldId: def.id,
-                        }}
-                        renderDisplay={() =>
-                          hasValue ? (
-                            <div
-                              className={tw(
-                                "text-gray-600",
-                                def.type !== CustomFieldType.MULTILINE_TEXT &&
-                                  "max-w-[350px]"
-                              )}
-                            >
-                              {def.type === CustomFieldType.MULTILINE_TEXT ? (
-                                <MarkdownViewer
-                                  content={
-                                    customFieldDisplayValue as RenderableTreeNode
-                                  }
-                                  allowExternalLinks
-                                />
-                              ) : isLink(customFieldDisplayValue as string) ? (
-                                <Button
-                                  variant="link-gray"
-                                  target="_blank"
-                                  to={buildCustomFieldLinkHref(
-                                    customFieldDisplayValue as string
-                                  )}
-                                >
-                                  {customFieldDisplayValue as string}
-                                </Button>
-                              ) : def.type === CustomFieldType.AMOUNT ? (
-                                formatCurrency({
-                                  value: fieldValue!.raw as number,
-                                  locale,
-                                  currency: asset.organization.currency,
-                                })
-                              ) : (
-                                (customFieldDisplayValue as string)
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-gray-400">Not set</span>
-                          )
-                        }
-                        renderEditor={() => {
-                          switch (def.type) {
-                            case CustomFieldType.MULTILINE_TEXT:
-                              return (
-                                <Input
-                                  label={def.name}
-                                  hideLabel
-                                  inputType="textarea"
-                                  name="fieldValue"
-                                  defaultValue={rawValue}
-                                  className="w-full"
-                                />
-                              );
-                            case CustomFieldType.BOOLEAN:
-                              return (
-                                <BooleanCustomFieldEditor
-                                  name="fieldValue"
-                                  label={def.name}
-                                  initialChecked={
-                                    fieldValue?.raw === "yes" ||
-                                    fieldValue?.raw === true
-                                  }
-                                  initialIsUnset={!hasValue}
-                                />
-                              );
-                            case CustomFieldType.DATE:
-                              return (
-                                <DateTimePicker
-                                  mode="date"
-                                  label={def.name}
-                                  hideLabel
-                                  name="fieldValue"
-                                  defaultValue={rawValue}
-                                  className="w-full"
-                                />
-                              );
-                            case CustomFieldType.OPTION:
-                              return (
-                                <select
-                                  aria-label={def.name}
-                                  name="fieldValue"
-                                  defaultValue={rawValue}
-                                  className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
-                                >
-                                  <option value="">Select an option</option>
-                                  {(def.options as string[] | null)
-                                    ?.filter(
-                                      (o: string) => o !== null && o !== ""
-                                    )
-                                    .map((option: string) => (
-                                      <option key={option} value={option}>
-                                        {option}
-                                      </option>
-                                    ))}
-                                </select>
-                              );
-                            case CustomFieldType.AMOUNT:
-                            case CustomFieldType.NUMBER:
-                              return (
-                                <Input
-                                  label={def.name}
-                                  hideLabel
-                                  type="text"
-                                  inputMode="decimal"
-                                  name="fieldValue"
-                                  defaultValue={rawValue}
-                                  className="w-full"
-                                />
-                              );
-                            default:
-                              return (
-                                <Input
-                                  label={def.name}
-                                  hideLabel
-                                  name="fieldValue"
-                                  defaultValue={rawValue}
-                                  className="w-full"
-                                />
-                              );
-                          }
-                        }}
-                      />
-                    );
-                  })}
-                </ul>
-              </Card>
-            </>
-          ) : null}
+          <CustomFieldsCard
+            rows={customFieldRows}
+            titles={linkTitles}
+            canEditAsset={canEditAsset}
+            locale={locale}
+            currency={asset.organization.currency}
+          />
         </div>
 
         <div className="w-full md:w-[360px] lg:ml-4">
@@ -1535,7 +1560,11 @@ export default function AssetOverview() {
             </Card>
           </When>
 
+          <AssetProblemReportsCard className="my-2" />
+
           <AssetReminderCards className="my-2" />
+
+          <AssetLastAuditCard assetId={asset.id} history={auditHistory} />
 
           {(() => {
             /**
@@ -1850,6 +1879,7 @@ export default function AssetOverview() {
               inLocationsQuantity={quantityData?.inLocations}
               inLocationsManualQuantity={quantityData?.inLocationsManual}
               reservedQuantity={quantityData?.reserved}
+              overCommitment={overCommitment}
               reservingBookingCount={quantityData?.reservingBookingCount}
               checkedOutQuantity={quantityData?.checkedOut}
               canUpdate={canUpdateAvailability}
@@ -1934,7 +1964,11 @@ export default function AssetOverview() {
               action: PermissionAction.read,
             })}
           >
-            <ScanDetails lastScan={lastScan} />
+            <ScanDetails
+              lastScan={lastScan}
+              target={{ assetId: asset.id }}
+              itemName={asset.title}
+            />
           </When>
         </div>
       </div>
@@ -1942,13 +1976,6 @@ export default function AssetOverview() {
   );
 }
 
-/**
- * Small helper for BOOLEAN custom fields.
- * Supports tri-state: yes / no / unset (empty string).
- * When `isUnset` is true the hidden input sends "" which
- * `buildCustomFieldValue` treats as undefined (no value stored).
- * This prevents "Not set" booleans from being forced to "no" on save.
- */
 /**
  * The unit count on a "Placed at locations" row, with "N in custody" on a
  * second, smaller line when some of the location's units are out with
@@ -1978,62 +2005,5 @@ function PlacementCount({
       </span>
       <span className="text-gray-400">{inCustody} in custody</span>
     </span>
-  );
-}
-
-function BooleanCustomFieldEditor({
-  name,
-  label,
-  initialChecked,
-  initialIsUnset = false,
-}: {
-  name: string;
-  label: string;
-  // why: named `initialChecked` / `initialIsUnset` rather than the more
-  // common `defaultChecked` / `defaultIsUnset` so they don't get treated
-  // as controlled-input defaults that should sync — once the user
-  // toggles, local state owns the value. Also silences react-doctor's
-  // `no-derived-useState` heuristic, which flags `default*`-named
-  // props seeded into useState as derived-state-in-disguise.
-  initialChecked: boolean;
-  initialIsUnset?: boolean;
-}) {
-  const [isUnset, setIsUnset] = useState(initialIsUnset);
-  const [checked, setChecked] = useState(initialChecked);
-  return (
-    <div className="flex items-center gap-2">
-      <input
-        type="hidden"
-        name={name}
-        value={isUnset ? "" : checked ? "yes" : "no"}
-      />
-      <Switch
-        aria-label={label}
-        checked={!isUnset && checked}
-        onCheckedChange={(val) => {
-          setIsUnset(false);
-          setChecked(val);
-        }}
-      />
-      <span className="text-sm text-gray-600">
-        {isUnset ? `${label} (not set)` : label}
-      </span>
-      {/*
-       * Clear is only offered when the field was originally unset
-       * (initialIsUnset === true) and the user has just toggled the Switch on,
-       * so they can revert without committing a yes/no value. Once cleared, the
-       * only way back is to flip the Switch — which automatically un-sets
-       * isUnset via the onCheckedChange handler above.
-       */}
-      {!isUnset && initialIsUnset && (
-        <button
-          type="button"
-          onClick={() => setIsUnset(true)}
-          className="text-xs text-gray-400 underline hover:text-gray-600"
-        >
-          Clear
-        </button>
-      )}
-    </div>
   );
 }

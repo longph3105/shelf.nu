@@ -38,6 +38,7 @@ import {
   assertCanAddBookingItems,
   validateBookingOwnership,
 } from "~/utils/booking-authorization.server";
+import { getClientHint } from "~/utils/client-hints";
 import { setCookie } from "~/utils/cookies.server";
 import { sendNotification } from "~/utils/emitter/send-notification.server";
 import { makeShelfError, ShelfError } from "~/utils/error";
@@ -50,6 +51,7 @@ import {
   PermissionEntity,
 } from "~/utils/permissions/permission.data";
 import { requirePermission } from "~/utils/roles.server";
+import { MAX_LIST_ITEMS } from "~/utils/zod";
 
 export const meta = () => [{ title: appendToMetaTitle("Add kit to booking") }];
 
@@ -64,7 +66,7 @@ const updateBookingSchema = z.object({
     }
     return val;
   }),
-  kitIds: z.array(z.string()).optional(),
+  kitIds: z.array(z.string()).max(MAX_LIST_ITEMS).optional(),
 });
 
 export async function loader({ context, request, params }: LoaderFunctionArgs) {
@@ -245,6 +247,7 @@ export async function action({ context, request, params }: ActionFunctionArgs) {
       userId,
       // Re-checks the add rule against the locked booking status.
       access,
+      hints: getClientHint(request),
     });
 
     // Distinct member assets just added — used to attribute the per-asset

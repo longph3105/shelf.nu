@@ -29,6 +29,8 @@ const mockNavigation = vi.fn();
 const mockLocation = vi.fn();
 
 vi.mock("react-router", () => ({
+  // The draft reads the action's answer to keep a save that got none.
+  useActionData: () => undefined,
   useNavigation: () => mockNavigation(),
   useLocation: () => mockLocation(),
 }));
@@ -50,6 +52,7 @@ function session(
     bookingId,
     bookingName: "Shoot day 1",
     bookingFrom: "2026-01-01T09:00:00.000Z",
+    bookingTo: "2026-01-01T17:00:00.000Z",
     bookingStatus: "RESERVED",
     checksOutScannedOnly: false,
     expectedModelRequests: [],

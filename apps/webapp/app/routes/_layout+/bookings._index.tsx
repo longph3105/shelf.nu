@@ -1,10 +1,18 @@
+import { useMemo } from "react";
 import { TagUseFor } from "@prisma/client";
 import type {
   MetaFunction,
   LoaderFunctionArgs,
   ShouldRevalidateFunction,
 } from "react-router";
-import { data, redirect, Link, Outlet, useMatches } from "react-router";
+import {
+  data,
+  redirect,
+  Link,
+  Outlet,
+  useLoaderData,
+  useMatches,
+} from "react-router";
 import BookingFilters from "~/components/booking/booking-filters";
 import BulkActionsDropdown from "~/components/booking/bulk-actions-dropdown";
 import CreateBookingDialog from "~/components/booking/create-booking-dialog";
@@ -20,6 +28,7 @@ import { ListContentWrapper } from "~/components/list/content-wrapper";
 import { Button } from "~/components/shared/button";
 import { Th } from "~/components/table";
 import { db } from "~/database/db.server";
+import { useListContextLinkState } from "~/hooks/use-list-context";
 import { hasGetAllValue } from "~/hooks/use-model-filters";
 import { useRoleAccess } from "~/hooks/use-role-access";
 import { decorateBookingsForList } from "~/modules/booking/list-flags.server";
@@ -28,6 +37,7 @@ import {
   getBookingsFilterData,
   getBookingsListWhereParams,
 } from "~/modules/booking/service.server";
+import { redirectFromStalePendingApprovalFilter } from "~/modules/booking/stale-pending-filter.server";
 import { setSelectedOrganizationIdCookie } from "~/modules/organization/context.server";
 import { TAG_WITH_COLOR_SELECT } from "~/modules/tag/constants";
 import {
@@ -112,6 +122,16 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
       const cookieParams = new URLSearchParams(filters);
       return redirect(`/bookings?${cookieParams.toString()}`);
     }
+
+    // A "Pending approval" filter left over from before approval was turned
+    // off lands on the unfiltered list instead of an empty one.
+    const stalePendingRedirect = await redirectFromStalePendingApprovalFilter({
+      request,
+      organizationId,
+      searchParams,
+      rewriteBookingsFilterCookie: true,
+    });
+    if (stalePendingRedirect) return stalePendingRedirect;
 
     const [
       { bookings, bookingCount },
@@ -318,6 +338,19 @@ export default function BookingsIndexPage({
     "$kitId.bookings",
   ].includes(currentRoute?.handle?.name);
 
+  /**
+   * Only the bookings index carries its list context: the neighbours lookup
+   * replays the index's own query, which is not what a child page lists.
+   */
+  // Child bookings pages render this with their own loader; only the index's
+  // page size matters, since only the index carries a list context.
+  const { perPage } = useLoaderData<BookingsIndexLoaderData>();
+  const linkState = useListContextLinkState("booking", perPage);
+  const listItemProps = useMemo(
+    () => (isChildBookingsPage ? undefined : { linkState }),
+    [isChildBookingsPage, linkState]
+  );
+
   const isBookingUpdateExisting =
     currentRoute?.handle?.name === "bookings.update-existing";
 
@@ -361,6 +394,7 @@ export default function BookingsIndexPage({
             newButtonContent: "Create your first booking",
           }}
           ItemComponent={ListBookingsContent}
+          extraItemComponentProps={listItemProps}
           headerChildren={
             <>
               <Th />
@@ -372,6 +406,8 @@ export default function BookingsIndexPage({
               <Th>Tags</Th>
               <Th>Custodian</Th>
               <Th>Created by</Th>
+              {/* Check-in/out icons and the ⋯ menu, see BookingQuickActions */}
+              <Th className="whitespace-nowrap text-right">Quick actions</Th>
             </>
           }
           headerExtraContent={

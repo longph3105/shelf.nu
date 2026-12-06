@@ -4,8 +4,19 @@ import {
   Prisma,
   type AssetIndexSettings,
 } from "@prisma/client";
-import { describe, expect, it, vi, vitest, beforeEach } from "vitest";
+import {
+  describe,
+  expect,
+  it,
+  vi,
+  vitest,
+  beforeEach,
+  onTestFinished,
+} from "vitest";
+import { createCustomField } from "@factories";
+import { URL_SHAPED_VALUE, expectValueOnlyInTag } from "@helpers/note-tags";
 import { extractStoragePath } from "~/components/assets/asset-image/utils";
+import type { Filter } from "~/components/assets/assets-index/advanced-filters/schema";
 import { db } from "~/database/db.server";
 import { getSupabaseAdmin } from "~/integrations/supabase/client";
 import {
@@ -16,12 +27,24 @@ import { lockAssetsForArchiveGuard } from "~/modules/asset/archive-lock.server";
 import { isModelShortfallMessage } from "~/modules/asset/archive-shortfall";
 import { assertAssetQuantityNotBelowReservations } from "~/modules/asset/availability-primitives.server";
 import type * as AvailabilityPrimitivesModule from "~/modules/asset/availability-primitives.server";
+import {
+  applyAssetModelDefaultsToAssets,
+  getAssetModelDefaults,
+} from "~/modules/asset-model/defaults.server";
 import { findModelReservationsShortAfterArchive } from "~/modules/booking-model-request/service.server";
 import { createSystemBookingNotes } from "~/modules/booking-note/service.server";
 import { getCategory } from "~/modules/category/service.server";
-import { checkAndNotifyLowStock } from "~/modules/consumption-log/low-stock.server";
+import {
+  checkAndNotifyLowStock,
+  syncLowStockMarkers,
+} from "~/modules/consumption-log/low-stock.server";
 import { lockAssetForQuantityUpdate } from "~/modules/consumption-log/quantity-lock.server";
 import { createConsumptionLog } from "~/modules/consumption-log/service.server";
+import type { StockState } from "~/modules/consumption-log/stock-ledger";
+import {
+  readStockState,
+  recordStockChanges,
+} from "~/modules/consumption-log/stock-ledger.server";
 import { getActiveCustomFields } from "~/modules/custom-field/service.server";
 import { bulkAssignKitCustody } from "~/modules/kit/service.server";
 import {
@@ -30,7 +53,9 @@ import {
   createNote,
 } from "~/modules/note/service.server";
 import { getQr } from "~/modules/qr/service.server";
+import { CUSTODY_FILTER_REFUSED } from "~/utils/custody-filter";
 import { ShelfError } from "~/utils/error";
+import { Logger } from "~/utils/logger";
 import { createSignedUrl } from "~/utils/storage.server";
 import { resolveAssetIdsForBulkOperation } from "./bulk-operations-helper.server";
 import { bookableListScopeWhere } from "./list-scope.server";
@@ -62,6 +87,7 @@ import {
   setKitCustodyAfterAssetImport,
   getActiveCustomFieldsForAsset,
   moveAssetLocationUnits,
+  getAdvancedPaginatedAndFilterableAssets,
   getAssets,
   parseAssetValuation,
   placeUnplacedUnits,
@@ -72,7 +98,9 @@ import {
   renderBulkAssetTitle,
   updateAsset,
   uploadDuplicateAssetMainImage,
+  bulkUpdateAssetMinQuantity,
 } from "./service.server";
+import type { UpdateAssetPayload } from "./types";
 import { buildLowStockWhere } from "./utils.server";
 
 // why: isolating asset service logic from actual database operations
@@ -91,6 +119,11 @@ vitest.mock("~/database/db.server", () => ({
     // why: getAssets resolves its search term to matching asset ids via the
     // shared buildAssetSearchUnion, executed as a raw query.
     $queryRaw: vitest.fn().mockResolvedValue([]),
+    // why: a move's location activity log lines are written in one batch;
+    // the rows handed over are the output the move tests assert.
+    locationNote: {
+      createMany: vitest.fn().mockResolvedValue({ count: 0 }),
+    },
     asset: {
       // why: createAsset's transaction writes the row through this stub, so a
       // test that needs the create to SUCCEED (rather than reject at a guard)
@@ -123,6 +156,9 @@ vitest.mock("~/database/db.server", () => ({
     // throws a TypeError instead of exercising the org check.
     assetModel: {
       findFirst: vitest.fn().mockResolvedValue(null),
+      // why: bulkCreateAssetsFromModel reads the model's defaults through
+      // getAssetModel before creating the batch.
+      findFirstOrThrow: vitest.fn().mockResolvedValue(null),
     },
     location: {
       findFirst: vitest.fn().mockResolvedValue(null),
@@ -134,6 +170,12 @@ vitest.mock("~/database/db.server", () => ({
     tag: {
       findMany: vitest.fn().mockResolvedValue([]),
     },
+    // why: `createAsset` proves a kit id belongs to the org before attaching
+    // the asset to it. [] = no such kit; a test that creates into a kit
+    // overrides it.
+    kit: {
+      findMany: vitest.fn().mockResolvedValue([]),
+    },
     // why: the bulk paths write their per-asset system notes inside the same
     // transaction as the mutation, so the delegate has to exist for the tx
     // body to run at all.
@@ -143,10 +185,12 @@ vitest.mock("~/database/db.server", () => ({
     qr: {
       update: vitest.fn().mockResolvedValue({}),
     },
-    // why: createAsset retypes the orphaned barcodes it reuses inside its
-    // create transaction, so the delegate has to exist for the tx body to run.
+    // why: createAsset retypes the orphaned barcodes it reuses, and frees the
+    // unattached ones holding a value it writes, inside its create
+    // transaction, so the delegate has to exist for the tx body to run.
     barcode: {
       updateMany: vitest.fn().mockResolvedValue({ count: 0 }),
+      deleteMany: vitest.fn().mockResolvedValue({ count: 0 }),
     },
     // why: checkOutQuantity finds/creates/increments the operator-allocated
     // custody row; releaseQuantity finds it then deletes or decrements by
@@ -241,6 +285,11 @@ vitest.mock("~/database/db.server", () => ({
     booking: {
       findMany: vitest.fn().mockResolvedValue([]),
     },
+    // why: bulk linking reads the workspace currency for the defaults-fill
+    // notes, only when the target model has defaults.
+    organization: {
+      findUniqueOrThrow: vitest.fn(),
+    },
   },
 }));
 
@@ -262,6 +311,15 @@ vitest.mock("~/modules/booking-model-request/service.server", () => ({
 // why: lockAssetsForArchiveGuard runs a raw SELECT ... FOR UPDATE that a
 // mocked tx cannot execute. Stub the lock itself, NOT the archived guard —
 // the guard's own behaviour is what these suites assert on.
+// why: the defaults fill has its own suite (`asset-model/defaults.server.test.ts`);
+// here the question is only whether bulk linking asks for it, and for which assets.
+vitest.mock("~/modules/asset-model/defaults.server", () => ({
+  getAssetModelDefaults: vitest.fn().mockResolvedValue(null),
+  applyAssetModelDefaultsToAssets: vitest
+    .fn()
+    .mockResolvedValue({ assetsFilled: 0, fieldsFilled: 0 }),
+}));
+
 vitest.mock("~/modules/asset/archive-lock.server", () => ({
   lockAssetsForArchiveGuard: vitest.fn(),
 }));
@@ -317,11 +375,35 @@ vitest.mock("~/modules/consumption-log/service.server", () => ({
   createConsumptionLog: vitest.fn().mockResolvedValue({}),
 }));
 
+// why: the ledger rows are derived from real placement reads, covered by
+// `stock-ledger.test.ts` and the in-memory `service.custody-source.test.ts`.
+// These suites assert the events each service hands the ledger.
+vitest.mock("~/modules/consumption-log/stock-ledger.server", () => ({
+  readStockState: vitest.fn().mockResolvedValue({
+    total: 0,
+    placed: new Map(),
+    ledgerStartedAt: null,
+  }),
+  readStockStates: vitest.fn().mockResolvedValue(new Map()),
+  recordStockChanges: vitest.fn().mockResolvedValue(undefined),
+}));
+
+/** Every ledger event the mocked `recordStockChanges` was handed, in order. */
+function recordedStockEvents() {
+  return vitest
+    .mocked(recordStockChanges)
+    .mock.calls.flatMap(([, { changes }]) =>
+      changes.flatMap((change) => change.events ?? [])
+    );
+}
+
 // why: wiring-only — assert that updateAsset invokes the low-stock notifier on
-// a quantity DROP without running the real debounce/email logic (that logic is
+// a quantity DROP, and that the bulk threshold change reconciles markers in
+// one call, without running the real debounce/email logic (that logic is
 // exhaustively tested in low-stock.server.test.ts).
 vitest.mock("~/modules/consumption-log/low-stock.server", () => ({
   checkAndNotifyLowStock: vitest.fn().mockResolvedValue(undefined),
+  syncLowStockMarkers: vitest.fn().mockResolvedValue(undefined),
 }));
 
 // why: avoid emitting real activity events during asset service tests; assert
@@ -428,11 +510,16 @@ vitest.mock("~/modules/location/service.server", () => ({
   createLocationsIfNotExists: vitest.fn().mockResolvedValue([]),
 }));
 
-// why: same as above for the per-location-timeline note writes that
-// `moveAssetLocationUnits` + `placeUnplacedUnits` queue post-tx.
-vitest.mock("~/modules/location-note/service.server", () => ({
-  createSystemLocationNote: vitest.fn().mockResolvedValue({}),
-}));
+// why: same as above for the "placed N units" timeline note
+// `placeUnplacedUnits` queues post-tx. A move's "added / removed" lines run
+// for real and are asserted from `db.locationNote.createMany`.
+vitest.mock(
+  "~/modules/location-note/service.server",
+  async (importOriginal) => ({
+    ...(await importOriginal<Record<string, unknown>>()),
+    createSystemLocationNote: vitest.fn().mockResolvedValue({}),
+  })
+);
 
 // why: control custom-field lookup so we can assert org+category scoping
 vitest.mock("~/modules/custom-field/service.server", () => ({
@@ -778,6 +865,112 @@ describe("duplicateAsset", () => {
         quantity: 1,
       },
     });
+    // The copy's arrival at the location reaches the Activity Summary.
+    expect(recordEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "ASSET_LOCATION_CHANGED",
+        assetId: "asset-new",
+        fromValue: null,
+        toValue: "loc-a",
+      }),
+      expect.anything()
+    );
+  });
+
+  it("adds every copy to the location in one line, once all copies exist", async () => {
+    // why: createAsset proves the location belongs to the org.
+    vi.mocked(db.location.findFirst).mockResolvedValue({
+      id: "loc-store",
+    } as never);
+    // why: each create re-reads its placed row; one per copy.
+    vi.mocked(db.asset.findUniqueOrThrow)
+      .mockResolvedValueOnce(placedAsset("c1", "Boxes (copy 1)") as never)
+      .mockResolvedValueOnce(placedAsset("c2", "Boxes (copy 2)") as never);
+
+    await duplicateAsset({
+      asset: makeSource({
+        assetLocations: [{ location: { id: "loc-store" } }],
+      }),
+      userId: "user-1",
+      amountOfDuplicates: 2,
+      organizationId: "org-1",
+    });
+
+    expect(db.locationNote.createMany).toHaveBeenCalledOnce();
+    expect(locationLines()).toEqual([
+      expect.objectContaining({
+        locationId: "loc-store",
+        userId: "user-1",
+        content: expect.stringContaining('count=2 ids="c1,c2"'),
+      }),
+    ]);
+  });
+
+  it("adds nothing to the location when a copy fails and the others are deleted", async () => {
+    // why: createAsset proves the location belongs to the org.
+    vi.mocked(db.location.findFirst).mockResolvedValue({
+      id: "loc-store",
+    } as never);
+    vi.mocked(db.asset.findUniqueOrThrow).mockResolvedValueOnce(
+      placedAsset("c1", "Boxes (copy 1)") as never
+    );
+    mockAssetCreate
+      .mockResolvedValueOnce({ id: "c1" })
+      .mockRejectedValueOnce(new Error("connection lost"));
+
+    await expect(
+      duplicateAsset({
+        asset: makeSource({
+          assetLocations: [{ location: { id: "loc-store" } }],
+        }),
+        userId: "user-1",
+        amountOfDuplicates: 2,
+        organizationId: "org-1",
+      })
+    ).rejects.toThrow();
+
+    expect(db.locationNote.createMany).not.toHaveBeenCalled();
+  });
+
+  it("copies stored custom field values as they are, even ones a Link field would refuse now", async () => {
+    vi.mocked(getActiveCustomFields).mockResolvedValue([
+      createCustomField({ id: "cfmanual", name: "Manual", format: "LINK" }),
+    ]);
+    // why: createAsset proves the custom fields belong to the org.
+    vi.mocked(db.customField.findMany).mockResolvedValueOnce([
+      { id: "cfmanual" },
+    ] as never);
+
+    await duplicateAsset({
+      asset: makeSource({
+        customFields: [
+          {
+            customFieldId: "cfmanual",
+            value: { raw: "see shelf", valueText: "see shelf" },
+          },
+          {
+            customFieldId: "cfinactive",
+            value: { raw: "kept off", valueText: "kept off" },
+          },
+        ] as unknown as SourceAsset["customFields"],
+      }),
+      userId: "user-1",
+      amountOfDuplicates: 1,
+      organizationId: "org-1",
+    });
+
+    expect(createdRows()).toEqual([
+      expect.objectContaining({
+        customFields: {
+          create: [
+            {
+              customFieldId: "cfmanual",
+              value: { raw: "see shelf", valueText: "see shelf" },
+            },
+          ],
+        },
+      }),
+    ]);
   });
 
   it("refuses to copy a quantity-tracked asset with no units in stock", async () => {
@@ -1356,6 +1549,203 @@ describe("createAsset quantity validation", () => {
         type: "INDIVIDUAL",
       })
     ).resolves.toEqual({ id: "asset-new" });
+    expect(recordStockChanges).not.toHaveBeenCalled();
+  });
+
+  it("records the starting stock of a quantity-tracked asset as INITIAL", async () => {
+    await createAsset({
+      title: "Test Cables",
+      description: "USB cables",
+      userId: "user-1",
+      categoryId: null,
+      valuation: null,
+      organizationId: "org-1",
+      type: "QUANTITY_TRACKED",
+      consumptionType: "ONE_WAY",
+      quantity: 100,
+    });
+
+    expect(recordStockChanges).toHaveBeenCalledWith(expect.anything(), {
+      organizationId: "org-1",
+      userId: "user-1",
+      changes: [
+        {
+          assetId: "asset-new",
+          before: { total: 0, placed: new Map(), ledgerStartedAt: null },
+          events: [{ category: "INITIAL", change: 100, locationId: undefined }],
+        },
+      ],
+    });
+  });
+});
+
+/**
+ * An asset as the create transaction re-reads it once it is placed at
+ * "Store", created by Sam Lee.
+ *
+ * @param id - The asset id
+ * @param title - The asset title
+ */
+function placedAsset(id: string, title: string) {
+  return {
+    id,
+    title,
+    type: "INDIVIDUAL",
+    unitOfMeasure: null,
+    assetLocations: [
+      { quantity: 1, location: { id: "loc-store", name: "Store" } },
+    ],
+    user: {
+      id: "user-1",
+      firstName: "Sam",
+      lastName: "Lee",
+      displayName: "Sam Lee",
+    },
+  };
+}
+
+/** Every location activity line written, across all `createMany` calls. */
+function locationLines() {
+  return vi
+    .mocked(db.locationNote.createMany)
+    .mock.calls.flatMap(([args]) => (args as { data: unknown[] }).data);
+}
+
+describe("createAsset first placement in the Activity Summary", () => {
+  const mockRecordEvent = recordEvent as ReturnType<typeof vitest.fn>;
+
+  /** The actions `createAsset` recorded, in call order. */
+  function recordedActions() {
+    return mockRecordEvent.mock.calls.map(
+      ([input]) => (input as { action: string }).action
+    );
+  }
+
+  beforeEach(() => {
+    vitest.clearAllMocks();
+    // why: createAsset proves the location belongs to the org before placing
+    // the asset there; a hit is how the org-scoped lookup says it does.
+    vi.mocked(db.location.findFirst).mockResolvedValue({
+      id: "loc-store",
+    } as never);
+  });
+
+  it("records an individual asset's location as a move from nowhere", async () => {
+    await createAsset({
+      title: "Sofa",
+      description: "",
+      userId: "user-1",
+      categoryId: null,
+      valuation: null,
+      organizationId: "org-1",
+      locationId: "loc-store",
+      type: "INDIVIDUAL",
+    });
+
+    expect(recordedActions()).toEqual([
+      "ASSET_CREATED",
+      "ASSET_LOCATION_CHANGED",
+    ]);
+    expect(mockRecordEvent).toHaveBeenLastCalledWith(
+      {
+        organizationId: "org-1",
+        actorUserId: "user-1",
+        action: "ASSET_LOCATION_CHANGED",
+        entityType: "ASSET",
+        entityId: "asset-new",
+        assetId: "asset-new",
+        locationId: "loc-store",
+        field: "locationId",
+        fromValue: null,
+        toValue: "loc-store",
+        meta: {},
+      },
+      expect.anything()
+    );
+  });
+
+  it("names the units a quantity-tracked pool starts with at its location", async () => {
+    await createAsset({
+      title: "Chairs",
+      description: "",
+      userId: "user-1",
+      categoryId: null,
+      valuation: null,
+      organizationId: "org-1",
+      locationId: "loc-store",
+      type: "QUANTITY_TRACKED",
+      consumptionType: "TWO_WAY",
+      quantity: 40,
+    });
+
+    expect(mockRecordEvent).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        action: "ASSET_LOCATION_CHANGED",
+        fromValue: null,
+        toValue: "loc-store",
+        meta: { quantity: 40 },
+      }),
+      expect.anything()
+    );
+  });
+
+  it("adds the new asset to its location's Activity tab after the commit", async () => {
+    // why: the re-read inside the create transaction returns the stored row;
+    // this is the shape it has once the placement exists.
+    vi.mocked(db.asset.findUniqueOrThrow).mockResolvedValueOnce({
+      id: "asset-new",
+      title: "Chairs",
+      type: "QUANTITY_TRACKED",
+      unitOfMeasure: null,
+      assetLocations: [
+        { quantity: 40, location: { id: "loc-store", name: "Store" } },
+      ],
+      user: {
+        id: "user-1",
+        firstName: "Sam",
+        lastName: "Lee",
+        displayName: "Sam Lee",
+      },
+    } as never);
+
+    await createAsset({
+      title: "Chairs",
+      description: "",
+      userId: "user-1",
+      categoryId: null,
+      valuation: null,
+      organizationId: "org-1",
+      locationId: "loc-store",
+      type: "QUANTITY_TRACKED",
+      consumptionType: "TWO_WAY",
+      quantity: 40,
+    });
+
+    const lines = vi
+      .mocked(db.locationNote.createMany)
+      .mock.calls.flatMap(([args]) => (args as { data: unknown[] }).data);
+    expect(lines).toEqual([
+      expect.objectContaining({
+        locationId: "loc-store",
+        type: "UPDATE",
+        userId: "user-1",
+        content: expect.stringMatching(/added .*40.* to .*Store/),
+      }),
+    ]);
+  });
+
+  it("records no location event for an asset created without a location", async () => {
+    await createAsset({
+      title: "Lamp",
+      description: "",
+      userId: "user-1",
+      categoryId: null,
+      valuation: null,
+      organizationId: "org-1",
+      type: "INDIVIDUAL",
+    });
+
+    expect(recordedActions()).toEqual(["ASSET_CREATED"]);
   });
 });
 
@@ -1839,17 +2229,17 @@ describe("releaseQuantity — consumptionType disposition", () => {
       custodyAssign: "anyone",
     });
 
-    // Exactly one log, classified as consumption. Writing RETURN here is the
-    // shipped bug: consumption reporting counts the units as back on the shelf.
-    expect(mockCreateConsumptionLog).toHaveBeenCalledTimes(1);
-    expect(mockCreateConsumptionLog).toHaveBeenCalledWith(
+    // Exactly one ledger event, classified as consumption, and no RETURN.
+    // Writing RETURN here is the shipped bug: consumption reporting counts
+    // the units as back on the shelf.
+    expect(mockCreateConsumptionLog).not.toHaveBeenCalled();
+    expect(recordedStockEvents()).toEqual([
       expect.objectContaining({
-        assetId: "asset-1",
         category: "CONSUME",
-        quantity: 10,
+        change: -10,
         custodianId: "tm-1",
-      })
-    );
+      }),
+    ]);
     expect(mockAssetUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: "asset-1" },
@@ -1878,10 +2268,10 @@ describe("releaseQuantity — consumptionType disposition", () => {
 
     // 10 gloves used up, 30 handed back in good condition. Destroying all 40
     // is the over-correction this split exists to prevent.
-    expect(mockCreateConsumptionLog).toHaveBeenCalledTimes(2);
-    expect(mockCreateConsumptionLog).toHaveBeenCalledWith(
-      expect.objectContaining({ category: "CONSUME", quantity: 10 })
-    );
+    expect(recordedStockEvents()).toEqual([
+      expect.objectContaining({ category: "CONSUME", change: -10 }),
+    ]);
+    expect(mockCreateConsumptionLog).toHaveBeenCalledTimes(1);
     expect(mockCreateConsumptionLog).toHaveBeenCalledWith(
       expect.objectContaining({ category: "RETURN", quantity: 30 })
     );
@@ -2207,6 +2597,8 @@ describe("bulkDeleteAssets — activity events", () => {
     ]);
 
     await bulkDeleteAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       assetIds: ["asset-1", "asset-2"],
       confirmation: "2",
       organizationId: "org-1",
@@ -2270,6 +2662,8 @@ describe("bulkUpdateAssetCategory — activity events", () => {
     });
 
     await bulkUpdateAssetCategory({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1", "asset-2", "asset-3"],
       organizationId: "org-1",
@@ -2308,6 +2702,8 @@ describe("bulkUpdateAssetCategory — activity events", () => {
     // categoryId: null skips the IDOR check, no need to mock category.findFirst
 
     await bulkUpdateAssetCategory({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1"],
       organizationId: "org-1",
@@ -2362,6 +2758,8 @@ describe("bulkAssignAssetTags — activity events", () => {
     ]);
 
     await bulkAssignAssetTags({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1", "asset-2"],
       organizationId: "org-1",
@@ -2446,7 +2844,7 @@ describe("updateAsset cross-org guards", () => {
 
     expect(db.location.findFirst).toHaveBeenCalledWith({
       where: { id: "location-from-org-B", organizationId: "org-A" },
-      select: { id: true },
+      select: { id: true, name: true },
     });
   });
 
@@ -2473,6 +2871,196 @@ describe("updateAsset cross-org guards", () => {
     expect(db.customField.findMany).toHaveBeenCalledWith({
       where: { id: { in: ["cf-from-org-B"] }, organizationId: "org-A" },
       select: { id: true },
+    });
+  });
+
+  it("rejects a tag from a different organization before writing", async () => {
+    expect.assertions(3);
+    // why: an empty result is how the org-scoped lookup reports a tag that
+    // belongs to another workspace.
+    (db.tag.findMany as ReturnType<typeof vitest.fn>).mockResolvedValueOnce([]);
+
+    await expect(
+      updateAsset({
+        id: "asset-1",
+        userId: "user-1",
+        organizationId: "org-A",
+        tags: { set: [{ id: "tag-from-org-B" }] },
+      } as any)
+    ).rejects.toThrow(ShelfError);
+
+    expect(db.tag.findMany).toHaveBeenCalledWith({
+      where: { id: { in: ["tag-from-org-B"] }, organizationId: "org-A" },
+      select: { id: true },
+    });
+    expect(db.asset.update).not.toHaveBeenCalled();
+  });
+
+  it("replaces the asset's tags with tags that belong to the organization", async () => {
+    expect.assertions(2);
+    // why: one matching row is how the org-scoped lookup reports that every
+    // submitted tag belongs to this workspace.
+    (db.tag.findMany as ReturnType<typeof vitest.fn>).mockResolvedValueOnce([
+      { id: "tag-in-org-A" },
+    ]);
+
+    await updateAsset({
+      id: "asset-1",
+      userId: "user-1",
+      organizationId: "org-A",
+      tags: { set: [{ id: "tag-in-org-A" }] },
+    } as any);
+
+    expect(db.tag.findMany).toHaveBeenCalledWith({
+      where: { id: { in: ["tag-in-org-A"] }, organizationId: "org-A" },
+      select: { id: true },
+    });
+    expect(db.asset.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tags: { set: [{ id: "tag-in-org-A" }] },
+        }),
+      })
+    );
+  });
+});
+
+describe("createAsset custody for a custodian", () => {
+  beforeEach(() => {
+    vitest.clearAllMocks();
+    // why: createAsset proves the custodian belongs to the org before
+    // connecting it; a hit is how the org-scoped lookup says it does.
+    vi.mocked(db.teamMember.findFirst).mockResolvedValue({
+      id: "tm-sam",
+    } as never);
+  });
+
+  /** The custody `createAsset` asked Prisma to create with the asset. */
+  function createdCustody() {
+    const [{ data }] = vi.mocked(db.asset.create).mock.calls[0] as unknown as [
+      { data: { custody?: { create: Record<string, unknown> } } },
+    ];
+    return data.custody?.create;
+  }
+
+  it("gives the custodian every unit of a quantity-tracked asset", async () => {
+    await createAsset({
+      title: "Chairs",
+      description: "",
+      userId: "user-1",
+      categoryId: null,
+      valuation: null,
+      organizationId: "org-1",
+      custodian: "tm-sam",
+      type: "QUANTITY_TRACKED",
+      consumptionType: "TWO_WAY",
+      quantity: 40,
+    });
+
+    // Without a quantity the column default of 1 would apply, leaving 39 of
+    // the 40 units free.
+    expect(createdCustody()).toEqual({
+      custodian: { connect: { id: "tm-sam" } },
+      quantity: 40,
+    });
+  });
+
+  it("takes the units from the location the asset is created at", async () => {
+    // why: the location is org-checked before the asset is created; a hit is
+    // how the lookup says it belongs to the workspace.
+    vi.mocked(db.location.findFirst).mockResolvedValue({
+      id: "loc-store",
+    } as never);
+    onTestFinished(() => {
+      vi.mocked(db.location.findFirst).mockResolvedValue(null);
+    });
+
+    await createAsset({
+      title: "Chairs",
+      description: "",
+      userId: "user-1",
+      categoryId: null,
+      valuation: null,
+      organizationId: "org-1",
+      custodian: "tm-sam",
+      type: "QUANTITY_TRACKED",
+      consumptionType: "TWO_WAY",
+      quantity: 40,
+      locationId: "loc-store",
+    });
+
+    expect(createdCustody()).toEqual({
+      custodian: { connect: { id: "tm-sam" } },
+      quantity: 40,
+      location: { connect: { id: "loc-store" } },
+    });
+  });
+
+  it("gives no direct custody to an asset created into a kit", async () => {
+    // why: the kit is org-checked before the asset is attached to it; a hit
+    // is how the lookup says it belongs to the workspace.
+    vi.mocked(db.kit.findMany).mockResolvedValue([{ id: "kit-1" }] as never);
+    onTestFinished(() => {
+      vi.mocked(db.kit.findMany).mockResolvedValue([]);
+    });
+
+    await createAsset({
+      title: "Chairs",
+      description: "",
+      userId: "user-1",
+      categoryId: null,
+      valuation: null,
+      organizationId: "org-1",
+      custodian: "tm-sam",
+      kitId: "kit-1",
+      type: "QUANTITY_TRACKED",
+      consumptionType: "TWO_WAY",
+      quantity: 40,
+    });
+
+    // The kit slice holds all 40 units; a second hold on them would leave
+    // the pool 40 units short.
+    expect(createdCustody()).toBeUndefined();
+  });
+
+  it("refuses a custodian from outside the workspace", async () => {
+    // why: a miss is how the org-scoped lookup says the team member is not
+    // in this workspace.
+    vi.mocked(db.teamMember.findFirst).mockResolvedValue(null);
+
+    await expect(
+      createAsset({
+        title: "Chairs",
+        description: "",
+        userId: "user-1",
+        categoryId: null,
+        valuation: null,
+        organizationId: "org-1",
+        custodian: "tm-other-org",
+        type: "QUANTITY_TRACKED",
+        consumptionType: "TWO_WAY",
+        quantity: 40,
+      })
+    ).rejects.toMatchObject({
+      message: "The selected team member could not be found in your workspace.",
+    });
+    expect(db.asset.create).not.toHaveBeenCalled();
+  });
+
+  it("leaves an individual asset's custody at its one unit", async () => {
+    await createAsset({
+      title: "Sofa",
+      description: "",
+      userId: "user-1",
+      categoryId: null,
+      valuation: null,
+      organizationId: "org-1",
+      custodian: "tm-sam",
+      type: "INDIVIDUAL",
+    });
+
+    expect(createdCustody()).toEqual({
+      custodian: { connect: { id: "tm-sam" } },
     });
   });
 });
@@ -2548,6 +3136,58 @@ describe("createAsset cross-org guards", () => {
     // never reach the org-scope lookup.
     expect(db.category.findFirst).not.toHaveBeenCalled();
   });
+
+  it("rejects a tag from a different organization before writing", async () => {
+    expect.assertions(3);
+    // why: an empty result is how the org-scoped lookup reports a tag that
+    // belongs to another workspace.
+    (db.tag.findMany as ReturnType<typeof vitest.fn>).mockResolvedValueOnce([]);
+
+    // The guard's own 400 and message reach the caller, so a stale tag tells
+    // the user what to fix instead of a generic "could not create".
+    await expect(
+      createAsset({
+        title: "New asset",
+        userId: "user-1",
+        organizationId: "org-A",
+        tags: { set: [{ id: "tag-from-org-B" }] },
+      } as any)
+    ).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringContaining("selected tags"),
+    });
+
+    expect(db.tag.findMany).toHaveBeenCalledWith({
+      where: { id: { in: ["tag-from-org-B"] }, organizationId: "org-A" },
+      select: { id: true },
+    });
+    expect(db.asset.create).not.toHaveBeenCalled();
+  });
+
+  it("connects tags that belong to the organization", async () => {
+    expect.assertions(2);
+    // why: one matching row is how the org-scoped lookup reports that every
+    // submitted tag belongs to this workspace.
+    (db.tag.findMany as ReturnType<typeof vitest.fn>).mockResolvedValueOnce([
+      { id: "tag-in-org-A" },
+    ]);
+
+    const created = await createAsset({
+      title: "New asset",
+      userId: "user-1",
+      organizationId: "org-A",
+      tags: { set: [{ id: "tag-in-org-A" }] },
+    } as any);
+
+    expect(created).toEqual({ id: "asset-new" });
+    expect(db.asset.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          tags: { connect: [{ id: "tag-in-org-A" }] },
+        }),
+      })
+    );
+  });
 });
 
 describe("createAsset reused barcodes", () => {
@@ -2596,6 +3236,86 @@ describe("createAsset reused barcodes", () => {
         }),
       })
     );
+  });
+
+  it("frees unattached barcodes holding a new value before creating the asset", async () => {
+    expect.assertions(3);
+
+    await createAsset({
+      title: "ZZ Test Asset",
+      description: null,
+      categoryId: null,
+      valuation: null,
+      userId: "user-1",
+      organizationId: "org-A",
+      barcodes: [
+        { type: "Code128", value: "zz-label-1" },
+        { type: "ExternalQR", value: "zz-Label-2" },
+        // Reused by id: connected as it is, so it must not be freed.
+        { type: "Code128", value: "ZZ-KEPT-1", existingId: "bc-orphan" },
+      ],
+    });
+
+    // Only this workspace's rows, only the values written as new rows
+    // (normalized per type), only rows attached to nothing, never the row
+    // the create connects by id.
+    expect(db.barcode.deleteMany).toHaveBeenCalledTimes(1);
+    expect(db.barcode.deleteMany).toHaveBeenCalledWith({
+      where: {
+        organizationId: "org-A",
+        value: { in: ["ZZ-LABEL-1", "zz-Label-2"], mode: "insensitive" },
+        assetId: null,
+        kitId: null,
+        id: { notIn: ["bc-orphan"] },
+      },
+    });
+    expect(
+      vitest.mocked(db.barcode.deleteMany).mock.invocationCallOrder[0]
+    ).toBeLessThan(vitest.mocked(db.asset.create).mock.invocationCallOrder[0]);
+  });
+
+  it("keeps a reused row when a new value differs from it only in case", async () => {
+    expect.assertions(1);
+
+    await createAsset({
+      title: "ZZ Test Asset",
+      description: null,
+      categoryId: null,
+      valuation: null,
+      userId: "user-1",
+      organizationId: "org-A",
+      barcodes: [
+        // The case-insensitive release matches `zz-code` against the reused
+        // `ZZ-CODE` row, which the create still connects by id.
+        { type: "ExternalQR", value: "ZZ-CODE", existingId: "bc-orphan" },
+        { type: "ExternalQR", value: "zz-code" },
+      ],
+    });
+
+    expect(db.barcode.deleteMany).toHaveBeenCalledWith({
+      where: {
+        organizationId: "org-A",
+        value: { in: ["zz-code"], mode: "insensitive" },
+        assetId: null,
+        kitId: null,
+        id: { notIn: ["bc-orphan"] },
+      },
+    });
+  });
+
+  it("frees nothing when the asset is created without barcodes", async () => {
+    expect.assertions(1);
+
+    await createAsset({
+      title: "ZZ Test Asset",
+      description: null,
+      categoryId: null,
+      valuation: null,
+      userId: "user-1",
+      organizationId: "org-A",
+    });
+
+    expect(db.barcode.deleteMany).not.toHaveBeenCalled();
   });
 
   it("does not touch existing barcodes when none are reused", async () => {
@@ -2891,10 +3611,9 @@ describe("updateAsset custom-field writes", () => {
     });
   });
 
-  // Regression for Sentry SHELF-WEBAPP-1KY / SHELF-WEBAPP-1MF: persisting custom
-  // field values must not use a nested `upsert`, which makes Prisma issue a
-  // SELECT-then-write per field (N+1). New values become a single `create`,
-  // existing ones an `updateMany` keyed by the value-row id we already loaded
+  // Custom field values must not use a nested `upsert`, which makes Prisma
+  // issue a SELECT-then-write per field. New values become a single `create`,
+  // existing ones an `updateMany` keyed by the value-row id already loaded
   // (`updateMany` so a concurrently-deleted row matches zero rows instead of
   // throwing P2025 and aborting the whole save).
   it("creates new custom-field values and updates existing ones without a nested upsert", async () => {
@@ -2946,6 +3665,56 @@ describe("updateAsset custom-field writes", () => {
     // Existence info is read in a single query, not once per field.
     expect(db.assetCustomFieldValue.findMany).toHaveBeenCalledTimes(1);
   });
+
+  // The form submits every field. Each nested `updateMany` entry and the
+  // nested `deleteMany` cost Prisma a lookup query, so only real changes may
+  // reach them.
+  it("writes only the fields whose value changed", async () => {
+    expect.assertions(3);
+
+    (
+      db.assetCustomFieldValue.findMany as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue([
+      {
+        id: "val-same",
+        customFieldId: "cf-same",
+        value: { raw: "kept", valueText: "kept" },
+        customField: { id: "cf-same", name: "Same", type: "TEXT" },
+      },
+      {
+        id: "val-cleared",
+        customFieldId: "cf-cleared",
+        value: { raw: "gone" },
+        customField: { id: "cf-cleared", name: "Cleared", type: "TEXT" },
+      },
+    ]);
+    (db.customField.findMany as ReturnType<typeof vitest.fn>).mockResolvedValue(
+      [{ id: "cf-same", name: "Same", type: "TEXT" }]
+    );
+
+    await updateAsset({
+      id: "asset-1",
+      userId: "user-1",
+      organizationId: "org-1",
+      customFieldsValues: [
+        // Same value, keys in a different order.
+        { id: "cf-same", value: { valueText: "kept", raw: "kept" } },
+        // Cleared, and has a stored row.
+        { id: "cf-cleared", value: null },
+        // Empty, and never had a stored row.
+        { id: "cf-never-set", value: null },
+      ],
+    } as any);
+
+    const { customFields } = (db.asset.update as ReturnType<typeof vitest.fn>)
+      .mock.calls[0][0].data;
+
+    expect(customFields.updateMany).toBeUndefined();
+    expect(customFields.create).toBeUndefined();
+    expect(customFields.deleteMany).toEqual({
+      customFieldId: { in: ["cf-cleared"] },
+    });
+  });
 });
 
 describe("updateAsset newLocationQuantity", () => {
@@ -2992,6 +3761,583 @@ describe("updateAsset newLocationQuantity", () => {
 
     // Validation fires before db.asset.update, so the update never runs.
     expect(db.asset.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("updateAsset location activity", () => {
+  beforeEach(() => {
+    vitest.clearAllMocks();
+    // why: the edit reads the asset several times with different selects
+    // (kit guard, before-state, type); route on the select, as the
+    // asset-model suite above does.
+    (db.asset.findUnique as ReturnType<typeof vitest.fn>).mockReset();
+    (db.asset.findUnique as ReturnType<typeof vitest.fn>).mockImplementation(
+      (q?: { select?: Record<string, unknown> }) => {
+        if (q?.select?.assetKits)
+          return Promise.resolve({
+            type: "INDIVIDUAL",
+            quantity: null,
+            assetKits: [],
+          });
+        if (q?.select?.type) return Promise.resolve({ type: "INDIVIDUAL" });
+        return Promise.resolve(null);
+      }
+    );
+    // why: both location ids resolve through org-scoped lookups.
+    (db.location.findFirst as ReturnType<typeof vitest.fn>).mockImplementation(
+      ({ where }: { where: { id: string } }) =>
+        Promise.resolve({
+          id: where.id,
+          name: where.id === "loc-old" ? "Old Office" : "New Office",
+        })
+    );
+    const tripod = {
+      id: "asset-1",
+      title: "Tripod",
+      type: "INDIVIDUAL",
+      unitOfMeasure: null,
+    };
+    // The update's `assetLocations` is the pre-rewrite snapshot the log reads.
+    (db.asset.update as ReturnType<typeof vitest.fn>).mockResolvedValue({
+      ...tripod,
+      assetLocations: [
+        {
+          locationId: "loc-old",
+          assetKitId: null,
+          quantity: 1,
+          location: { id: "loc-old", name: "Old Office" },
+        },
+      ],
+    });
+    // why: a placement rewrite re-reads the row it just wrote.
+    (
+      db.asset.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({ ...tripod, assetLocations: [] });
+    // why: the placement rewrite locks the asset row with a raw query.
+    (
+      lockAssetForQuantityUpdate as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      id: "asset-1",
+      organizationId: "org-1",
+      type: "INDIVIDUAL",
+      quantity: null,
+    });
+    (
+      db.assetLocation.findMany as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue([]);
+  });
+
+  const john = '{% link to="/settings/team/users/user-1" text="John Doe" /%}';
+  const oldLoc = '{% link to="/locations/loc-old" text="Old Office" /%}';
+  const newLoc = '{% link to="/locations/loc-new" text="New Office" /%}';
+
+  /** The rows handed to `createMany`, as `[locationId, content]`. */
+  function locationLog() {
+    return (
+      db.locationNote.createMany as ReturnType<typeof vitest.fn>
+    ).mock.calls
+      .flatMap(([args]) => args.data)
+      .map((row: { locationId: string; content: string }) => [
+        row.locationId,
+        row.content,
+      ]);
+  }
+
+  it("logs the move on the activity log of both locations", async () => {
+    await updateAsset({
+      id: "asset-1",
+      userId: "user-1",
+      organizationId: "org-1",
+      currentLocationId: "loc-old",
+      newLocationId: "loc-new",
+    } as unknown as Parameters<typeof updateAsset>[0]);
+
+    const tripod = '{% link to="/assets/asset-1" text="Tripod" /%}';
+    expect(locationLog()).toEqual([
+      [
+        "loc-new",
+        `${john} added ${tripod} to ${newLoc}. Moved from ${oldLoc}.`,
+      ],
+      [
+        "loc-old",
+        `${john} removed ${tripod} from ${oldLoc}. Moved to ${newLoc}.`,
+      ],
+    ]);
+  });
+
+  it("logs a removal only when the location is cleared", async () => {
+    await updateAsset({
+      id: "asset-1",
+      userId: "user-1",
+      organizationId: "org-1",
+      currentLocationId: "loc-old",
+      newLocationId: null,
+    } as unknown as Parameters<typeof updateAsset>[0]);
+
+    const tripod = '{% link to="/assets/asset-1" text="Tripod" /%}';
+    expect(locationLog()).toEqual([
+      ["loc-old", `${john} removed ${tripod} from ${oldLoc}.`],
+    ]);
+  });
+
+  /** A quantity-tracked "Pens" pool of 10 with these manual placements. */
+  function pensPlacedAt(rows: Array<[string, string, number]>) {
+    (db.asset.findUnique as ReturnType<typeof vitest.fn>).mockImplementation(
+      (q?: { select?: Record<string, unknown> }) => {
+        if (q?.select?.assetKits)
+          return Promise.resolve({
+            type: "QUANTITY_TRACKED",
+            quantity: 10,
+            assetKits: [],
+          });
+        if (q?.select?.type)
+          return Promise.resolve({ type: "QUANTITY_TRACKED" });
+        return Promise.resolve(null);
+      }
+    );
+    const pens = {
+      id: "asset-1",
+      title: "Pens",
+      type: "QUANTITY_TRACKED",
+      quantity: 10,
+      unitOfMeasure: "pcs",
+    };
+    (db.asset.update as ReturnType<typeof vitest.fn>).mockResolvedValue({
+      ...pens,
+      assetLocations: rows.map(([id, name, quantity], index) => ({
+        id: `al-${index}`,
+        locationId: id,
+        assetKitId: null,
+        quantity,
+        createdAt: new Date(2026, 0, index + 1),
+        location: { id, name },
+      })),
+    });
+    (
+      db.asset.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({ ...pens, assetLocations: [] });
+    (
+      lockAssetForQuantityUpdate as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      id: "asset-1",
+      organizationId: "org-1",
+      type: "QUANTITY_TRACKED",
+      quantity: 10,
+    });
+  }
+  const penLink = '{% link to="/assets/asset-1" text="Pens" /%}';
+
+  it("names every location a move empties, not only the current one", async () => {
+    pensPlacedAt([
+      ["loc-old", "Old Office", 6],
+      ["loc-van", "Van", 4],
+    ]);
+
+    await updateAsset({
+      id: "asset-1",
+      userId: "user-1",
+      organizationId: "org-1",
+      currentLocationId: "loc-old",
+      newLocationId: "loc-new",
+      newLocationQuantity: 10,
+    } as unknown as Parameters<typeof updateAsset>[0]);
+
+    const van = '{% link to="/locations/loc-van" text="Van" /%}';
+    expect(locationLog()).toEqual([
+      [
+        "loc-new",
+        `${john} added 10 pcs of ${penLink} to ${newLoc}. Moved from ${oldLoc}, ${van}.`,
+      ],
+      [
+        "loc-old",
+        `${john} removed 6 pcs of ${penLink} from ${oldLoc}. Moved to ${newLoc}.`,
+      ],
+      [
+        "loc-van",
+        `${john} removed 4 pcs of ${penLink} from ${van}. Moved to ${newLoc}.`,
+      ],
+    ]);
+  });
+
+  it("logs a new quantity at the same location, as the phone route does", async () => {
+    pensPlacedAt([["loc-old", "Old Office", 4]]);
+
+    await updateAsset({
+      id: "asset-1",
+      userId: "user-1",
+      organizationId: "org-1",
+      currentLocationId: "loc-old",
+      newLocationId: "loc-old",
+      newLocationQuantity: 6,
+    } as unknown as Parameters<typeof updateAsset>[0]);
+
+    expect(locationLog()).toEqual([
+      ["loc-old", `${john} added 2 pcs of ${penLink} to ${oldLoc}.`],
+    ]);
+  });
+
+  it("logs the unit count it wrote to the new placement", async () => {
+    pensPlacedAt([["loc-old", "Old Office", 10]]);
+
+    await updateAsset({
+      id: "asset-1",
+      userId: "user-1",
+      organizationId: "org-1",
+      currentLocationId: "loc-old",
+      newLocationId: "loc-new",
+      newLocationQuantity: 7,
+    } as unknown as Parameters<typeof updateAsset>[0]);
+
+    const written = (
+      db.assetLocation.create as ReturnType<typeof vitest.fn>
+    ).mock.calls.map(
+      (call) =>
+        (call[0] as { data: { locationId: string; quantity: number } }).data
+    );
+    expect(written).toEqual([
+      expect.objectContaining({ locationId: "loc-new", quantity: 7 }),
+    ]);
+    expect(locationLog()[0]).toEqual([
+      "loc-new",
+      `${john} added 7 pcs of ${penLink} to ${newLoc}. Moved from ${oldLoc}.`,
+    ]);
+  });
+
+  it("keeps a saved edit when the user lookup for the location log fails", async () => {
+    pensPlacedAt([["loc-old", "Old Office", 4]]);
+    const loggerError = vitest
+      .spyOn(Logger, "error")
+      .mockImplementation(() => undefined);
+    (db.user.findFirst as ReturnType<typeof vitest.fn>).mockRejectedValueOnce(
+      new Error("connection reset")
+    );
+
+    await expect(
+      updateAsset({
+        id: "asset-1",
+        userId: "user-1",
+        organizationId: "org-1",
+        currentLocationId: "loc-old",
+        newLocationId: "loc-old",
+        newLocationQuantity: 6,
+      } as unknown as Parameters<typeof updateAsset>[0])
+    ).resolves.toBeDefined();
+
+    expect(db.locationNote.createMany).not.toHaveBeenCalled();
+    expect(loggerError).toHaveBeenCalled();
+    loggerError.mockRestore();
+  });
+
+  it("keeps a saved move when the user lookup for its notes fails", async () => {
+    pensPlacedAt([["loc-old", "Old Office", 10]]);
+    const loggerError = vitest
+      .spyOn(Logger, "error")
+      .mockImplementation(() => undefined);
+    (db.user.findFirst as ReturnType<typeof vitest.fn>).mockRejectedValueOnce(
+      new Error("connection reset")
+    );
+
+    await expect(
+      updateAsset({
+        id: "asset-1",
+        userId: "user-1",
+        organizationId: "org-1",
+        currentLocationId: "loc-old",
+        newLocationId: "loc-new",
+        newLocationQuantity: 10,
+      } as unknown as Parameters<typeof updateAsset>[0])
+    ).resolves.toBeDefined();
+
+    expect(loggerError).toHaveBeenCalled();
+    loggerError.mockRestore();
+  });
+
+  it("counts a quantity move the same way the phone route does", async () => {
+    // 10 pens at Old Office; 4 placed at New Office, 6 left unplaced.
+    (db.asset.findUnique as ReturnType<typeof vitest.fn>).mockImplementation(
+      (q?: { select?: Record<string, unknown> }) => {
+        if (q?.select?.assetKits)
+          return Promise.resolve({
+            type: "QUANTITY_TRACKED",
+            quantity: 10,
+            assetKits: [],
+          });
+        if (q?.select?.type)
+          return Promise.resolve({ type: "QUANTITY_TRACKED" });
+        return Promise.resolve(null);
+      }
+    );
+    const pens = {
+      id: "asset-1",
+      title: "Pens",
+      type: "QUANTITY_TRACKED",
+      quantity: 10,
+      unitOfMeasure: "pcs",
+    };
+    (db.asset.update as ReturnType<typeof vitest.fn>).mockResolvedValue({
+      ...pens,
+      assetLocations: [
+        {
+          locationId: "loc-old",
+          assetKitId: null,
+          quantity: 10,
+          location: { id: "loc-old", name: "Old Office" },
+        },
+      ],
+    });
+    (
+      db.asset.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({ ...pens, assetLocations: [] });
+    (
+      lockAssetForQuantityUpdate as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      id: "asset-1",
+      organizationId: "org-1",
+      type: "QUANTITY_TRACKED",
+      quantity: 10,
+    });
+
+    await updateAsset({
+      id: "asset-1",
+      userId: "user-1",
+      organizationId: "org-1",
+      currentLocationId: "loc-old",
+      newLocationId: "loc-new",
+      newLocationQuantity: 4,
+    } as unknown as Parameters<typeof updateAsset>[0]);
+
+    const penLink = '{% link to="/assets/asset-1" text="Pens" /%}';
+    expect(locationLog()).toEqual([
+      [
+        "loc-new",
+        `${john} added 4 pcs of ${penLink} to ${newLoc}. Moved from ${oldLoc}.`,
+      ],
+      [
+        "loc-old",
+        `${john} removed 4 pcs of ${penLink} from ${oldLoc}. Moved to ${newLoc}.`,
+      ],
+      ["loc-old", `${john} removed 6 pcs of ${penLink} from ${oldLoc}.`],
+    ]);
+  });
+});
+
+describe("updateAsset multi-placement location guard", () => {
+  beforeEach(() => {
+    vitest.clearAllMocks();
+    // `clearAllMocks` only resets call history, not queued `*Once`
+    // values. Reset the findUnique mock so any leftover queue from a
+    // prior test can't bleed into the kit-guard fetch here.
+    vi.mocked(db.asset.findUnique).mockReset();
+    vi.mocked(db.asset.findUnique).mockResolvedValue(null);
+    (db.asset.update as ReturnType<typeof vitest.fn>).mockResolvedValue({
+      id: "pool-1",
+      type: "QUANTITY_TRACKED",
+      quantity: 14,
+      assetLocations: [],
+    });
+    // The post-transaction re-read feeds the location-change notes, which
+    // render the asset's title: a bare `{}` would crash the markdoc
+    // wrappers instead of exercising the placement path.
+    (
+      db.asset.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      id: "pool-1",
+      title: "Pool",
+      type: "QUANTITY_TRACKED",
+      quantity: 14,
+      unitOfMeasure: "units",
+      assetLocations: [],
+    });
+    (
+      db.assetLocation.findMany as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue([]);
+  });
+
+  /**
+   * Typed payload factory for the guard tests: the location fields an
+   * edit-form style submission carries, plus the fields
+   * `UpdateAssetPayload` requires. Building payloads through the type
+   * keeps the fixtures honest when the contract changes, instead of
+   * opting out of it with an untyped assertion.
+   */
+  function poolLocationPayload(
+    overrides: Partial<UpdateAssetPayload> = {}
+  ): UpdateAssetPayload {
+    return {
+      id: "pool-1",
+      userId: "user-1",
+      organizationId: "org-A",
+      newLocationId: "loc-d",
+      currentLocationId: "loc-a",
+      request: new Request("http://localhost/assets/pool-1/edit"),
+      ...overrides,
+    };
+  }
+
+  /** Typed stock state for the 14-unit pool, placed as given. */
+  function poolStockState(placed: [string, number][]): StockState {
+    return {
+      total: 14,
+      placed: new Map(placed),
+      ledgerStartedAt: new Date("2026-10-01T00:00:00.000Z"),
+    };
+  }
+
+  /** Kit-guard fetch result for a 14-unit pool placed 5 / 5 / 4. */
+  function mockMultiPlacedPool() {
+    (db.asset.findUnique as ReturnType<typeof vitest.fn>).mockResolvedValueOnce(
+      {
+        type: "QUANTITY_TRACKED",
+        quantity: 14,
+        assetKits: [],
+        assetLocations: [
+          { id: "placement-a" },
+          { id: "placement-b" },
+          { id: "placement-c" },
+        ],
+      }
+    );
+  }
+
+  it("refuses a quantity-less location change for a pool placed at multiple locations", async () => {
+    // The asset edit form (and the companion edit screen) submit only
+    // `newLocationId` / `currentLocationId`, with no per-location quantity
+    // and no warning. The placement rewrite would delete every manual
+    // placement and put all 14 units at the new location.
+    mockMultiPlacedPool();
+
+    await expect(updateAsset(poolLocationPayload())).rejects.toMatchObject({
+      status: 400,
+      title: "Asset is placed at multiple locations",
+    });
+
+    // Only manual placements count toward the guard: the guard fetch
+    // scopes `assetLocations` to `assetKitId: null`, so kit-driven rows
+    // are never counted.
+    expect(db.asset.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        select: expect.objectContaining({
+          assetLocations: {
+            where: { assetKitId: null },
+            select: { id: true },
+          },
+        }),
+      })
+    );
+
+    // The refusal fires before the transaction, so nothing is written.
+    expect(db.asset.update).not.toHaveBeenCalled();
+    expect(db.assetLocation.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("still allows the update-location dialog path, which warns and submits an explicit quantity", async () => {
+    mockMultiPlacedPool();
+    (db.location.findFirst as ReturnType<typeof vitest.fn>).mockResolvedValue({
+      id: "loc-d",
+      name: "Storage D",
+    });
+    (
+      lockAssetForQuantityUpdate as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      id: "pool-1",
+      organizationId: "org-A",
+      type: "QUANTITY_TRACKED",
+      quantity: 14,
+      title: "Pool",
+      unitOfMeasure: "units",
+    });
+    vi.mocked(readStockState).mockResolvedValueOnce(
+      poolStockState([
+        ["loc-a", 5],
+        ["loc-b", 5],
+        ["loc-c", 4],
+      ])
+    );
+
+    await updateAsset(poolLocationPayload({ newLocationQuantity: 14 }));
+
+    expect(db.asset.update).toHaveBeenCalled();
+    expect(db.assetLocation.deleteMany).toHaveBeenCalled();
+  });
+
+  it("still allows a quantity-less location change for a pool placed at a single location", async () => {
+    (db.asset.findUnique as ReturnType<typeof vitest.fn>).mockResolvedValueOnce(
+      {
+        type: "QUANTITY_TRACKED",
+        quantity: 14,
+        assetKits: [],
+        assetLocations: [{ id: "placement-a" }],
+      }
+    );
+    (db.location.findFirst as ReturnType<typeof vitest.fn>).mockResolvedValue({
+      id: "loc-d",
+      name: "Storage D",
+    });
+    (
+      lockAssetForQuantityUpdate as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      id: "pool-1",
+      organizationId: "org-A",
+      type: "QUANTITY_TRACKED",
+      quantity: 14,
+      title: "Pool",
+      unitOfMeasure: "units",
+    });
+    vi.mocked(readStockState).mockResolvedValueOnce(
+      poolStockState([["loc-a", 14]])
+    );
+
+    await updateAsset(poolLocationPayload());
+
+    expect(db.asset.update).toHaveBeenCalled();
+    // The guard fetch counts manual placements only, same as in the
+    // refusal case above.
+    expect(db.asset.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        select: expect.objectContaining({
+          assetLocations: {
+            where: { assetKitId: null },
+            select: { id: true },
+          },
+        }),
+      })
+    );
+  });
+
+  it("allows a quantity-less location change for an individual asset placed at several locations", async () => {
+    // The guard counts placements only for QUANTITY_TRACKED pools. An
+    // INDIVIDUAL asset has a single location by definition, so several
+    // placement rows in its fetch result must not refuse the change.
+    (db.asset.findUnique as ReturnType<typeof vitest.fn>).mockResolvedValueOnce(
+      {
+        type: "INDIVIDUAL",
+        quantity: null,
+        assetKits: [],
+        assetLocations: [
+          { id: "placement-a" },
+          { id: "placement-b" },
+          { id: "placement-c" },
+        ],
+      }
+    );
+    (db.location.findFirst as ReturnType<typeof vitest.fn>).mockResolvedValue({
+      id: "loc-d",
+      name: "Storage D",
+    });
+    (
+      lockAssetForQuantityUpdate as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      id: "pool-1",
+      organizationId: "org-A",
+      type: "INDIVIDUAL",
+      quantity: null,
+      title: "Pool",
+      unitOfMeasure: null,
+    });
+
+    await updateAsset(poolLocationPayload());
+
+    expect(db.asset.update).toHaveBeenCalled();
   });
 });
 
@@ -3104,6 +4450,48 @@ describe("replaceAssetPlacements", () => {
       })
     );
   });
+
+  it("logs units that leave one location for another as a move", async () => {
+    (
+      db.assetLocation.findMany as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue([
+      {
+        locationId: "loc-9",
+        quantity: 40,
+        location: { id: "loc-9", name: "Warehouse" },
+      },
+    ]);
+
+    await replaceAssetPlacements({
+      assetId: "asset-1",
+      organizationId: "org-1",
+      userId: "user-1",
+      placements: [{ locationId: "loc-1", quantity: 20 }],
+    });
+
+    const john = '{% link to="/settings/team/users/user-1" text="John Doe" /%}';
+    const pens = '{% link to="/assets/asset-1" text="Pens" /%}';
+    const baghdad = '{% link to="/locations/loc-1" text="Baghdad Store" /%}';
+    const warehouse = '{% link to="/locations/loc-9" text="Warehouse" /%}';
+    expect(
+      (db.locationNote.createMany as ReturnType<typeof vitest.fn>).mock.calls
+        .flatMap(([args]) => args.data)
+        .map((row: { locationId: string; content: string }) => [
+          row.locationId,
+          row.content,
+        ])
+    ).toEqual([
+      [
+        "loc-1",
+        `${john} added 20 pcs of ${pens} to ${baghdad}. Moved from ${warehouse}.`,
+      ],
+      [
+        "loc-9",
+        `${john} removed 20 pcs of ${pens} from ${warehouse}. Moved to ${baghdad}.`,
+      ],
+      ["loc-9", `${john} removed 20 pcs of ${pens} from ${warehouse}.`],
+    ]);
+  });
 });
 
 /**
@@ -3123,6 +4511,8 @@ describe("updateAsset stock-lowering guard", () => {
     (db.asset.update as ReturnType<typeof vitest.fn>).mockResolvedValue({
       id: "asset-1",
       quantity: 5,
+      // The real update includes the pre-write placements; none here.
+      assetLocations: [],
     });
     // why: a reduction also runs the placement guard, which reads the manual
     // placement rows. `clearAllMocks` keeps implementations, so reset it here
@@ -3251,6 +4641,13 @@ describe("updateAsset stock-lowering guard", () => {
       name: "Storage B",
     });
 
+    const stockBefore = {
+      total: 10,
+      placed: new Map([["loc-1", 10]]),
+      ledgerStartedAt: new Date("2026-10-01T00:00:00.000Z"),
+    };
+    vi.mocked(readStockState).mockResolvedValueOnce(stockBefore);
+
     await updateAsset({
       id: "asset-1",
       userId: "user-1",
@@ -3261,6 +4658,24 @@ describe("updateAsset stock-lowering guard", () => {
     } as any);
 
     expect(db.asset.update).toHaveBeenCalled();
+    // The ledger diffs the stock read under the lock, before the first write,
+    // against the stock after the placement rewrite.
+    expect(vi.mocked(readStockState).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(db.asset.update).mock.invocationCallOrder[0]
+    );
+    expect(recordStockChanges).toHaveBeenCalledWith(expect.anything(), {
+      organizationId: "org-1",
+      userId: "user-1",
+      changes: [
+        {
+          assetId: "asset-1",
+          before: stockBefore,
+          events: [
+            expect.objectContaining({ category: "ADJUSTMENT", change: -5 }),
+          ],
+        },
+      ],
+    });
   });
 
   it("refuses when the replacement placement itself exceeds the new total", async () => {
@@ -3678,17 +5093,16 @@ describe("updateAsset quantity audit trail", () => {
       request: new Request("http://localhost"),
     } as any);
 
-    // ConsumptionLog stores the positive delta (|4 − 10| = 6) as an ADJUSTMENT,
-    // written inside the quantity tx (tx threaded through).
-    expect(mockCreateConsumptionLog).toHaveBeenCalledWith(
-      expect.objectContaining({
-        assetId: "asset-1",
-        category: "ADJUSTMENT",
-        quantity: 6,
-        userId: "user-1",
-      })
+    // The ledger gets the signed change (4 − 10 = −6) as an ADJUSTMENT,
+    // inside the quantity tx (tx threaded through).
+    expect(recordStockChanges).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ organizationId: "org-1", userId: "user-1" })
     );
-    // The direction the log can't carry is captured by the event's from/to.
+    expect(recordedStockEvents()).toEqual([
+      expect.objectContaining({ category: "ADJUSTMENT", change: -6 }),
+    ]);
+    // The activity event records the same change as from/to.
     expect(mockRecordEvents).toHaveBeenCalledWith(
       expect.arrayContaining([
         expect.objectContaining({
@@ -3795,8 +5209,8 @@ describe("updateAsset quantity audit trail", () => {
       request: new Request("http://localhost"),
     } as any);
 
-    // delta 0 → no stock-movement audit (createConsumptionLog rejects qty 0).
-    expect(mockCreateConsumptionLog).not.toHaveBeenCalled();
+    // delta 0 → no stock-movement event for the ledger.
+    expect(recordedStockEvents()).toEqual([]);
     // No field actually changed, so no quantity event is recorded.
     const emittedQuantityEvent = mockRecordEvents.mock.calls.some(([events]) =>
       (events as Array<{ action: string }>).some(
@@ -3876,6 +5290,9 @@ describe("bulk custody — refusals of the selection answer 400", () => {
 
   const checkOut = () =>
     bulkCheckOutAssets({
+      custodySearchScope: "all",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       allowedTeamMemberIds: "all" as const,
       userId: "user-1",
       assetIds: ["asset-1"],
@@ -3888,6 +5305,9 @@ describe("bulk custody — refusals of the selection answer 400", () => {
 
   const checkIn = () =>
     bulkCheckInAssets({
+      custodySearchScope: "all",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       allowedTeamMemberIds: "all" as const,
       userId: "user-1",
       assetIds: ["asset-1"],
@@ -4200,6 +5620,9 @@ describe("bulkCheckOutAssets — SELF_SERVICE guard", () => {
     let caught: unknown;
     try {
       await bulkCheckOutAssets({
+        custodySearchScope: "all",
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         allowedTeamMemberIds: "all" as const,
         userId: "user-current",
         assetIds: ["asset-1"],
@@ -4247,6 +5670,9 @@ describe("bulkCheckOutAssets — SELF_SERVICE guard", () => {
 
     await expect(
       bulkCheckOutAssets({
+        custodySearchScope: "all",
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         allowedTeamMemberIds: "all" as const,
         userId: "user-current",
         assetIds: ["asset-1"],
@@ -4290,6 +5716,9 @@ describe("bulkCheckOutAssets — SELF_SERVICE guard", () => {
     let threw403 = false;
     try {
       await bulkCheckOutAssets({
+        custodySearchScope: "all",
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         allowedTeamMemberIds: "all" as const,
         userId: "user-current",
         assetIds: ["asset-1"],
@@ -4329,6 +5758,9 @@ describe("bulkCheckOutAssets — SELF_SERVICE guard", () => {
     let threw403 = false;
     try {
       await bulkCheckOutAssets({
+        custodySearchScope: "all",
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         allowedTeamMemberIds: "all" as const,
         userId: "user-current",
         assetIds: ["asset-1"],
@@ -4368,6 +5800,9 @@ describe("bulkCheckOutAssets — SELF_SERVICE guard", () => {
     let threw403 = false;
     try {
       await bulkCheckOutAssets({
+        custodySearchScope: "all",
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         allowedTeamMemberIds: "all" as const,
         userId: "user-current",
         // why: `role` was optional pre-main; main made it required so every
@@ -4530,6 +5965,8 @@ describe("bulkUpdateAssetCategory", () => {
     });
 
     await bulkUpdateAssetCategory({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1", "asset-2", "asset-3"],
       organizationId: "org-1",
@@ -4568,6 +6005,8 @@ describe("bulkUpdateAssetCategory", () => {
     ]);
 
     await bulkUpdateAssetCategory({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1"],
       organizationId: "org-1",
@@ -4589,6 +6028,8 @@ describe("bulkUpdateAssetCategory", () => {
 
     await expect(
       bulkUpdateAssetCategory({
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         userId: "user-1",
         assetIds: ["asset-1"],
         organizationId: "org-1",
@@ -4596,7 +6037,11 @@ describe("bulkUpdateAssetCategory", () => {
         // @ts-expect-error settings not relevant for this test
         settings: {},
       })
-    ).rejects.toThrow(ShelfError);
+    ).rejects.toMatchObject({
+      status: 404,
+      title: "Category not found",
+      message: expect.stringContaining("does not exist"),
+    });
   });
 });
 
@@ -4643,6 +6088,10 @@ describe("bulkUpdateAssetModel", () => {
     ]);
 
     await bulkUpdateAssetModel({
+      locale: "en-US",
+      currency: "USD",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1", "asset-2"],
       organizationId: "org-1",
@@ -4691,6 +6140,10 @@ describe("bulkUpdateAssetModel", () => {
     ]);
 
     const result = await bulkUpdateAssetModel({
+      locale: "en-US",
+      currency: "USD",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1"],
       organizationId: "org-1",
@@ -4729,6 +6182,10 @@ describe("bulkUpdateAssetModel", () => {
     ]);
 
     await bulkUpdateAssetModel({
+      locale: "en-US",
+      currency: "USD",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1"],
       organizationId: "org-1",
@@ -4776,6 +6233,10 @@ describe("bulkUpdateAssetModel", () => {
     db.asset.findMany.mockResolvedValue(rows);
 
     await bulkUpdateAssetModel({
+      locale: "en-US",
+      currency: "USD",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1", "asset-2", "asset-3"],
       organizationId: "org-1",
@@ -4813,6 +6274,10 @@ describe("bulkUpdateAssetModel", () => {
     ]);
 
     await bulkUpdateAssetModel({
+      locale: "en-US",
+      currency: "USD",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1"],
       organizationId: "org-1",
@@ -4826,6 +6291,58 @@ describe("bulkUpdateAssetModel", () => {
     });
   });
 
+  it("fills the empty fields of the assets that join the model, in the transaction", async () => {
+    // Joining a model is joining it, whatever the button: the bulk link has to
+    // apply the model's defaults the way the edit form does, to the assets
+    // that actually changed and to no others.
+    const modelDefaults = {
+      id: "model-1",
+      name: "Panasonic PT-VZ580",
+      defaultCategoryId: "cat-1",
+      defaultValuation: null,
+      customFieldDefaults: [],
+    };
+    vitest.mocked(getAssetModelDefaults).mockResolvedValueOnce(modelDefaults);
+    vitest
+      .mocked(applyAssetModelDefaultsToAssets)
+      .mockResolvedValueOnce({ assetsFilled: 1, fieldsFilled: 1 });
+    //@ts-expect-error mock setup
+    db.asset.findMany.mockResolvedValue([
+      { id: "asset-1", type: "INDIVIDUAL", assetModelId: null },
+      { id: "asset-2", type: "INDIVIDUAL", assetModelId: "model-1" },
+    ]);
+
+    const result = await bulkUpdateAssetModel({
+      locale: "en-AU",
+      currency: "AUD",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
+      userId: "user-1",
+      assetIds: ["asset-1", "asset-2"],
+      organizationId: "org-1",
+      assetModelId: "model-1",
+      // @ts-expect-error settings shape not relevant, only pass-through is
+      settings: { mode: "SIMPLE" },
+    });
+
+    expect(applyAssetModelDefaultsToAssets).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        model: modelDefaults,
+        // asset-2 was already on the model, so it is not filled.
+        assetIds: ["asset-1"],
+        currency: "AUD",
+        locale: "en-AU",
+      })
+    );
+    // The defaults are read inside the transaction, on its client.
+    expect(getAssetModelDefaults).toHaveBeenCalledWith(
+      { assetModelId: "model-1", organizationId: "org-1" },
+      expect.anything()
+    );
+    expect(result.filled).toBe(1);
+  });
+
   it("links the individually tracked assets and skips quantity-tracked ones", async () => {
     expect.assertions(5);
     //@ts-expect-error mock setup
@@ -4836,6 +6353,10 @@ describe("bulkUpdateAssetModel", () => {
     ]);
 
     const result = await bulkUpdateAssetModel({
+      locale: "en-US",
+      currency: "USD",
+      lastAuditDateAccess: "available",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1", "asset-2", "asset-3"],
       organizationId: "org-1",
@@ -4852,6 +6373,7 @@ describe("bulkUpdateAssetModel", () => {
       moved: 0,
       skippedQuantityTracked: 1,
       modelName: "Panasonic PT-VZ580",
+      filled: 0,
     });
     // The model is read ONCE. `assertAssetModelBelongsToOrg` returns the row it
     // already had to fetch, so the toast label costs no second round trip —
@@ -4868,6 +6390,12 @@ describe("bulkUpdateAssetModel", () => {
       // `asset: update` is ADMIN/OWNER-only, so this bulk path declares that
       // the custodian filter needs no narrowing.
       allowedTeamMemberIds: "all",
+      custodySearchScope: "all",
+      // The caller's access reaches the resolver unchanged, so a select-all
+      // over a last audit date filter works for those allowed to see it.
+      lastAuditDateAccess: "available",
+      // The caller's list scope reaches the resolver unchanged too.
+      bookableScope: null,
     });
     expect(db.asset.updateMany).toHaveBeenCalledWith({
       where: { id: { in: ["asset-1", "asset-3"] }, organizationId: "org-1" },
@@ -4891,6 +6419,10 @@ describe("bulkUpdateAssetModel", () => {
     ]);
 
     const result = await bulkUpdateAssetModel({
+      locale: "en-US",
+      currency: "USD",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1", "asset-2", "asset-3"],
       organizationId: "org-1",
@@ -4912,6 +6444,10 @@ describe("bulkUpdateAssetModel", () => {
     ]);
 
     const result = await bulkUpdateAssetModel({
+      locale: "en-US",
+      currency: "USD",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1", "asset-2"],
       organizationId: "org-1",
@@ -4945,6 +6481,10 @@ describe("bulkUpdateAssetModel", () => {
     // Removing a model from assets that can never have had one is a no-op,
     // not a rule violation. Only the LINK direction rejects.
     const result = await bulkUpdateAssetModel({
+      locale: "en-US",
+      currency: "USD",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1"],
       organizationId: "org-1",
@@ -4970,6 +6510,10 @@ describe("bulkUpdateAssetModel", () => {
 
     await expect(
       bulkUpdateAssetModel({
+        locale: "en-US",
+        currency: "USD",
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         userId: "user-1",
         assetIds: ["asset-1"],
         organizationId: "org-1",
@@ -4995,6 +6539,10 @@ describe("bulkUpdateAssetModel", () => {
 
     await expect(
       bulkUpdateAssetModel({
+        locale: "en-US",
+        currency: "USD",
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         userId: "user-1",
         assetIds: ["asset-1"],
         organizationId: "org-1",
@@ -5022,6 +6570,10 @@ describe("bulkUpdateAssetModel", () => {
     db.asset.findMany.mockResolvedValue([]);
 
     const result = await bulkUpdateAssetModel({
+      locale: "en-US",
+      currency: "USD",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["foreign-asset-1", "foreign-asset-2"],
       organizationId: "org-1",
@@ -5038,6 +6590,10 @@ describe("bulkUpdateAssetModel", () => {
     expect.assertions(2);
 
     const result = await bulkUpdateAssetModel({
+      locale: "en-US",
+      currency: "USD",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: [],
       organizationId: "org-1",
@@ -5053,6 +6609,7 @@ describe("bulkUpdateAssetModel", () => {
       moved: 0,
       skippedQuantityTracked: 0,
       modelName: null,
+      filled: 0,
     });
     expect(db.asset.updateMany).not.toHaveBeenCalled();
   });
@@ -5088,6 +6645,8 @@ describe("bulkAssignAssetTags", () => {
       });
 
     await bulkAssignAssetTags({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1", "asset-2"],
       organizationId: "org-1",
@@ -5124,6 +6683,8 @@ describe("bulkAssignAssetTags", () => {
 
     await expect(
       bulkAssignAssetTags({
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         userId: "user-1",
         assetIds: ["asset-1"],
         organizationId: "org-1",
@@ -5149,6 +6710,8 @@ describe("bulkAssignAssetTags", () => {
     });
 
     await bulkAssignAssetTags({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-1"],
       organizationId: "org-1",
@@ -5178,6 +6741,8 @@ describe("bulkDeleteAssets", () => {
     ]);
 
     await bulkDeleteAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       assetIds: ["asset-1", "asset-2"],
       confirmation: "2",
       organizationId: "org-1",
@@ -5212,6 +6777,8 @@ describe("bulkDeleteAssets", () => {
     db.asset.findMany.mockResolvedValue([]);
 
     await bulkDeleteAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       assetIds: [],
       confirmation: "0",
       organizationId: "org-1",
@@ -5231,6 +6798,8 @@ describe("bulkDeleteAssets", () => {
     db.asset.findMany.mockResolvedValue([{ id: "asset-1", mainImage: null }]);
 
     await bulkDeleteAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       assetIds: ["asset-1"],
       confirmation: "1",
       organizationId: "org-1",
@@ -5261,6 +6830,9 @@ describe("custody SELF_SERVICE self-restriction (bulk services)", () => {
 
     await expect(
       bulkCheckOutAssets({
+        custodySearchScope: "all",
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         allowedTeamMemberIds: "all" as const,
         userId: "me",
         custodyAssign: "self",
@@ -5341,6 +6913,9 @@ describe("bulkCheckOutAssets — status guard gates the batch", () => {
 
     await expect(
       bulkCheckOutAssets({
+        custodySearchScope: "all",
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         allowedTeamMemberIds: "all" as const,
         userId: "user-current",
         assetIds: ["asset-1", "asset-2"],
@@ -5360,6 +6935,9 @@ describe("bulkCheckOutAssets — status guard gates the batch", () => {
     // is the client's cue to refresh, not a server fault. `shouldBeCaptured`
     // is false for the same reason — this must not page anyone.
     const caught = await bulkCheckOutAssets({
+      custodySearchScope: "all",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       allowedTeamMemberIds: "all" as const,
       userId: "user-current",
       assetIds: ["asset-1", "asset-2"],
@@ -5382,6 +6960,9 @@ describe("bulkCheckOutAssets — status guard gates the batch", () => {
     // Downstream note/event stubs may be incomplete; all this asserts is that
     // the gate itself did not fire and custody insertion was reached.
     await bulkCheckOutAssets({
+      custodySearchScope: "all",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       allowedTeamMemberIds: "all" as const,
       userId: "user-current",
       assetIds: ["asset-1", "asset-2"],
@@ -5504,6 +7085,75 @@ describe("bulkCreateAssetsFromModel — pre-validation rejects before any write"
   // manual walk-through, not by an automated test.
 });
 
+describe("bulkCreateAssetsFromModel location activity", () => {
+  const ARGS = {
+    assetModelId: "model-1",
+    count: 3,
+    nameTemplate: "Chair {i}",
+    organizationId: "org-1",
+    userId: "user-1",
+    locationId: "loc-store",
+  };
+
+  beforeEach(() => {
+    vitest.clearAllMocks();
+    // why: the model and the location are proven to belong to the org, and
+    // the model's defaults are read, before anything is created.
+    vi.mocked(db.assetModel.findFirst).mockResolvedValue({
+      id: "model-1",
+    } as never);
+    vi.mocked(db.assetModel.findFirstOrThrow).mockResolvedValue({
+      id: "model-1",
+      defaultCategoryId: null,
+      defaultValuation: null,
+    } as never);
+    vi.mocked(db.location.findFirst).mockResolvedValue({
+      id: "loc-store",
+    } as never);
+    vi.mocked(db.asset.create).mockReset();
+    vi.mocked(db.asset.create).mockResolvedValue({ id: "asset-new" } as never);
+  });
+
+  it("adds the whole batch to its location in one line", async () => {
+    // why: each create re-reads its placed row; one per asset.
+    vi.mocked(db.asset.findUniqueOrThrow)
+      .mockResolvedValueOnce(placedAsset("a1", "Chair 1") as never)
+      .mockResolvedValueOnce(placedAsset("a2", "Chair 2") as never)
+      .mockResolvedValueOnce(placedAsset("a3", "Chair 3") as never);
+
+    const result = await bulkCreateAssetsFromModel(ARGS);
+
+    expect(result).toEqual({ createdAssetIds: ["a1", "a2", "a3"] });
+    expect(db.locationNote.createMany).toHaveBeenCalledOnce();
+    expect(locationLines()).toEqual([
+      expect.objectContaining({
+        locationId: "loc-store",
+        userId: "user-1",
+        content: expect.stringContaining('count=3 ids="a1,a2,a3"'),
+      }),
+    ]);
+  });
+
+  it("still adds the assets saved before a batch stops part-way", async () => {
+    vi.mocked(db.asset.findUniqueOrThrow).mockResolvedValueOnce(
+      placedAsset("a1", "Chair 1") as never
+    );
+    vi.mocked(db.asset.create)
+      .mockResolvedValueOnce({ id: "a1" } as never)
+      .mockRejectedValueOnce(new Error("connection lost"));
+
+    const result = await bulkCreateAssetsFromModel(ARGS);
+
+    expect(result).toMatchObject({ createdAssetIds: ["a1"], failedAt: 1 });
+    expect(locationLines()).toEqual([
+      expect.objectContaining({
+        locationId: "loc-store",
+        content: expect.stringContaining("Chair 1"),
+      }),
+    ]);
+  });
+});
+
 describe("moveAssetLocationUnits", () => {
   // Typed handles for the mocks we drive directly. The `findFirst`
   // mock is used twice per happy-path: once for the source row, once
@@ -5572,6 +7222,36 @@ describe("moveAssetLocationUnits", () => {
       ({ where }: { where: { id: string } }) =>
         Promise.resolve({ id: where.id, name: where.id })
     );
+  });
+
+  it("logs the move on the activity log of both locations", async () => {
+    mockAssetLocationFindFirst
+      .mockResolvedValueOnce({ id: "al-src", quantity: 100 })
+      .mockResolvedValueOnce(null);
+
+    await moveAssetLocationUnits(baseArgs);
+
+    const john = '{% link to="/settings/team/users/user-1" text="John Doe" /%}';
+    const cables = '{% link to="/assets/asset-1" text="USB-C Cables" /%}';
+    const from = '{% link to="/locations/loc-from" text="loc-from" /%}';
+    const to = '{% link to="/locations/loc-to" text="loc-to" /%}';
+    expect(
+      (db.locationNote.createMany as ReturnType<typeof vitest.fn>).mock.calls
+        .flatMap(([args]) => args.data)
+        .map((row: { locationId: string; content: string }) => [
+          row.locationId,
+          row.content,
+        ])
+    ).toEqual([
+      [
+        "loc-to",
+        `${john} added 25 boxes of ${cables} to ${to}. Moved from ${from}.`,
+      ],
+      [
+        "loc-from",
+        `${john} removed 25 boxes of ${cables} from ${from}. Moved to ${to}.`,
+      ],
+    ]);
   });
 
   it("creates a new destination row when 25/100 are moved to a fresh location", async () => {
@@ -5977,6 +7657,42 @@ describe("placeUnplacedUnits", () => {
   });
 });
 
+describe("getAssets sort", () => {
+  const findManyMock = vi.mocked(db.asset.findMany);
+
+  beforeEach(() => {
+    findManyMock.mockReset().mockResolvedValue([]);
+  });
+
+  /** Runs getAssets with the given sort and returns the orderBy it used. */
+  async function orderByFor(orderBy: string, orderDirection: string) {
+    await getAssets({
+      organizationId: "org_1",
+      custodySearchScope: "all",
+      page: 1,
+      perPage: 20,
+      // The URL can carry any string; these casts stand in for that input.
+      orderBy: orderBy as never,
+      orderDirection: orderDirection as never,
+    });
+    return findManyMock.mock.calls[0][0]!.orderBy;
+  }
+
+  it("sorts by a listed column, then id", async () => {
+    expect(await orderByFor("title", "asc")).toEqual([
+      { title: "asc" },
+      { id: "asc" },
+    ]);
+  });
+
+  it("falls back to the creation date for an unlisted column or direction", async () => {
+    expect(await orderByFor("passwordHash", "sideways")).toEqual([
+      { createdAt: "desc" },
+      { id: "asc" },
+    ]);
+  });
+});
+
 describe("getAssets low-stock filter", () => {
   const findManyMock = vi.mocked(db.asset.findMany);
 
@@ -5986,6 +7702,7 @@ describe("getAssets low-stock filter", () => {
 
   const base = {
     organizationId: "org_1",
+    custodySearchScope: "all" as const,
     page: 1,
     perPage: 20,
     orderBy: "createdAt" as const,
@@ -6030,6 +7747,7 @@ describe("getAssets search via UNION", () => {
 
   const base = {
     organizationId: "org_1",
+    custodySearchScope: "all" as const,
     page: 1,
     perPage: 20,
     orderBy: "createdAt" as const,
@@ -6043,15 +7761,33 @@ describe("getAssets search via UNION", () => {
     // no-args call); this suite always calls it with args, so the mock
     // is asserted non-null rather than widening the type in every test.
     const where = findManyMock.mock.calls[0][0]!.where!;
-    expect(where.OR).toEqual([{ id: { in: ["a1", "a2"] } }]);
-    // exactly one fetch — no fallback re-query
+    expect(where.AND).toEqual([{ id: { in: ["a1", "a2"] } }]);
+    expect(where.OR).toBeUndefined();
+    // exactly one fetch, no fallback re-query
     expect(findManyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("matches custodian names only on the viewer's own custody when they may not see all custody", async () => {
+    await getAssets({
+      ...base,
+      custodySearchScope: { userId: "viewer_1" },
+      search: "chair",
+    });
+    const sql = queryRawMock.mock.calls[0][0] as Prisma.Sql;
+    expect(sql.sql).toContain('tm."userId" = ?');
+    expect(sql.values).toContain("viewer_1");
+  });
+
+  it("matches every custodian's name for a viewer who sees all custody", async () => {
+    await getAssets({ ...base, search: "chair" });
+    const sql = queryRawMock.mock.calls[0][0] as Prisma.Sql;
+    expect(sql.sql).not.toContain('tm."userId" = ?');
   });
 
   it("does not run the UNION when there is no search term", async () => {
     await getAssets({ ...base, search: null });
     expect(queryRawMock).not.toHaveBeenCalled();
-    expect(findManyMock.mock.calls[0][0]!.where!.OR).toBeUndefined();
+    expect(findManyMock.mock.calls[0][0]!.where!.AND).toBeUndefined();
   });
 
   it("fail-closed: whitespace-only search matches nothing, no UNION", async () => {
@@ -6060,24 +7796,73 @@ describe("getAssets search via UNION", () => {
     expect(findManyMock.mock.calls[0][0]!.where!.id).toEqual({ in: [] });
   });
 
-  it("preserves filter OR-entanglement: uncategorized appends after the search id set", async () => {
+  it("narrows the search with uncategorized instead of adding to it", async () => {
     await getAssets({
       ...base,
       search: "chair",
       categoriesIds: ["uncategorized"],
     });
     const where = findManyMock.mock.calls[0][0]!.where!;
-    expect(where.OR).toEqual([
+    expect(where.OR).toBeUndefined();
+    expect(where.AND).toEqual([
       { id: { in: ["a1", "a2"] } },
-      { categoryId: { in: ["uncategorized"] } },
-      { categoryId: null },
+      {
+        OR: [{ categoryId: { in: ["uncategorized"] } }, { categoryId: null }],
+      },
     ]);
+  });
+
+  it("narrows the search with a tag filter instead of adding to it", async () => {
+    await getAssets({ ...base, search: "chair", tagsIds: ["tag-1"] });
+    const where = findManyMock.mock.calls[0][0]!.where!;
+    expect(where.OR).toBeUndefined();
+    expect(where.AND).toEqual([
+      { id: { in: ["a1", "a2"] } },
+      { OR: [{ tags: { some: { id: { in: ["tag-1"] } } } }] },
+    ]);
+  });
+
+  it("keeps 'untagged' and picked tags in one group, ANDed with the search", async () => {
+    await getAssets({
+      ...base,
+      search: "chair",
+      tagsIds: ["untagged", "tag-1"],
+    });
+    const where = findManyMock.mock.calls[0][0]!.where!;
+    expect(where.AND).toEqual([
+      { id: { in: ["a1", "a2"] } },
+      {
+        OR: [
+          { tags: { none: {} } },
+          { tags: { some: { id: { in: ["tag-1"] } } } },
+        ],
+      },
+    ]);
+  });
+
+  it("ANDs the custodian and without-location groups with the search", async () => {
+    await getAssets({
+      ...base,
+      search: "chair",
+      teamMemberIds: ["tm-1"],
+      locationIds: ["without-location"],
+    });
+    const where = findManyMock.mock.calls[0][0]!.where!;
+    expect(where.OR).toBeUndefined();
+    const groups = where.AND as Prisma.AssetWhereInput[];
+    expect(groups[0]).toEqual({ id: { in: ["a1", "a2"] } });
+    // One group per filter: location first, then custodian.
+    expect(groups).toHaveLength(3);
+    expect(groups[1].OR).toContainEqual({ assetLocations: { none: {} } });
+    expect(groups[2].OR).toContainEqual({
+      custody: { some: { teamMemberId: { in: ["tm-1"] } } },
+    });
   });
 
   it("empty search-id set yields an empty id filter (matches nothing on its own)", async () => {
     queryRawMock.mockResolvedValue([]);
     await getAssets({ ...base, search: "zzz-no-match" });
-    expect(findManyMock.mock.calls[0][0]!.where!.OR).toEqual([
+    expect(findManyMock.mock.calls[0][0]!.where!.AND).toEqual([
       { id: { in: [] } },
     ]);
   });
@@ -6106,6 +7891,69 @@ describe("getAssets search via UNION", () => {
     // short-circuited before the asset fetch (both findMany and count)
     expect(findManyMock).not.toHaveBeenCalled();
     expect(countMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("getAssets filter groups without a search", () => {
+  const findManyMock = vi.mocked(db.asset.findMany);
+  const countMock = vi.mocked(db.asset.count);
+
+  beforeEach(() => {
+    findManyMock.mockReset().mockResolvedValue([]);
+    countMock.mockReset().mockResolvedValue(0);
+  });
+
+  const base = {
+    organizationId: "org_1",
+    custodySearchScope: "all" as const,
+    page: 1,
+    perPage: 20,
+    orderBy: "createdAt" as const,
+    orderDirection: "desc" as const,
+  };
+
+  it("ANDs uncategorized, untagged and without-location as separate groups", async () => {
+    await getAssets({
+      ...base,
+      categoriesIds: ["uncategorized"],
+      tagsIds: ["untagged", "tag-1"],
+      locationIds: ["without-location"],
+    });
+    // why: findMany's args are typed optional; this path always passes them.
+    const where = findManyMock.mock.calls[0][0]!.where!;
+
+    expect(where.OR).toBeUndefined();
+    expect(where.AND).toEqual([
+      {
+        OR: [{ categoryId: { in: ["uncategorized"] } }, { categoryId: null }],
+      },
+      {
+        OR: [
+          { tags: { none: {} } },
+          { tags: { some: { id: { in: ["tag-1"] } } } },
+        ],
+      },
+      {
+        OR: [
+          {
+            assetLocations: {
+              some: { locationId: { in: ["without-location"] } },
+            },
+          },
+          { assetLocations: { none: {} } },
+        ],
+      },
+    ]);
+  });
+
+  it("matches nothing for a refused custodian filter, even with 'without custody' beside it", async () => {
+    await getAssets({
+      ...base,
+      teamMemberIds: [CUSTODY_FILTER_REFUSED, "without-custody"],
+    });
+    const where = findManyMock.mock.calls[0][0]!.where!;
+
+    expect(where.AND).toContainEqual({ id: CUSTODY_FILTER_REFUSED });
   });
 });
 
@@ -6272,7 +8120,7 @@ describe("archiveAsset", () => {
           expect.objectContaining({
             bookingId: "b1",
             content: expect.stringContaining(
-              "This booking's reservation of **Sony A7** is now 1 unit short for its dates."
+              'This booking\'s reservation of {% name text="Sony A7" /%} is now 1 unit short for its dates.'
             ),
           }),
         ],
@@ -6280,6 +8128,41 @@ describe("archiveAsset", () => {
       },
       expect.anything()
     );
+  });
+
+  it("keeps a URL-shaped model name inside a name tag in the shortfall note", async () => {
+    mockFindFirst.mockResolvedValue({
+      id: "a1",
+      type: "INDIVIDUAL",
+      status: "AVAILABLE",
+      archivedAt: null,
+      assetModelId: "model-1",
+    });
+    mockUpdateMany.mockResolvedValue({ count: 1 });
+
+    // why: a model named like a URL leaves "Shoot" one unit short.
+    vitest
+      .mocked(findModelReservationsShortAfterArchive)
+      .mockResolvedValueOnce([
+        {
+          bookingId: "b1",
+          bookingName: "Shoot",
+          modelName: URL_SHAPED_VALUE,
+          short: 1,
+        },
+      ]);
+
+    await archiveAsset({
+      id: "a1",
+      organizationId: "org-1",
+      actorUserId: "u1",
+      confirmModelShortfall: true,
+    });
+
+    const [{ notes }] = vitest
+      .mocked(createSystemBookingNotes)
+      .mock.calls.at(-1)!;
+    expectValueOnlyInTag(notes[0].content, URL_SHAPED_VALUE, ["name"]);
   });
 
   it("writes an Activity note naming who archived the asset", async () => {
@@ -6604,6 +8487,8 @@ describe("bulkArchiveAssets", () => {
     mockUpdateMany.mockResolvedValue({ count: 2 });
 
     const result = await bulkArchiveAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       organizationId: "org-1",
       assetIds: ["a1", "a2", "a3"],
       settings: {} as never,
@@ -6651,6 +8536,8 @@ describe("bulkArchiveAssets", () => {
     mockUpdateMany.mockResolvedValue({ count: 1 });
 
     const result = await bulkArchiveAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       organizationId: "org-1",
       assetIds: ["a1", "a2"],
       settings: {} as never,
@@ -6677,6 +8564,8 @@ describe("bulkArchiveAssets", () => {
     mockUpdateMany.mockResolvedValue({ count: 0 });
 
     const result = await bulkArchiveAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       organizationId: "org-1",
       assetIds: ["a1"],
       settings: {} as never,
@@ -6696,6 +8585,8 @@ describe("bulkArchiveAssets", () => {
     mockFindMany.mockResolvedValue([]);
 
     const result = await bulkArchiveAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       organizationId: "org-1",
       assetIds: ["a1", "a2"],
       settings: {} as never,
@@ -6725,6 +8616,8 @@ describe("bulkUnarchiveAssets", () => {
     mockUpdateMany.mockResolvedValue({ count: 2 });
 
     const result = await bulkUnarchiveAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       organizationId: "org-1",
       assetIds: ["a1", "a2"],
       settings: {} as never,
@@ -6749,6 +8642,8 @@ describe("bulkUnarchiveAssets", () => {
     mockUpdateMany.mockResolvedValue({ count: 1 });
 
     const result = await bulkUnarchiveAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       organizationId: "org-1",
       assetIds: ["a1", "a2"],
       settings: {} as never,
@@ -6775,6 +8670,8 @@ describe("bulkUnarchiveAssets", () => {
     mockUpdateMany.mockResolvedValue({ count: 1 });
 
     await bulkUnarchiveAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       organizationId: "org-1",
       assetIds: ["a1"],
       settings: {} as never,
@@ -6799,6 +8696,8 @@ describe("bulkUnarchiveAssets", () => {
       .mockResolvedValueOnce([]);
 
     const result = await bulkUnarchiveAssets({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       organizationId: "org-1",
       assetIds: ["a1"],
       settings: {} as never,
@@ -6820,6 +8719,7 @@ describe("availability writes on archived assets (issue #382)", () => {
       id: "a1",
       organizationId: "org-1",
       availableToBook: false,
+      userId: "user-1",
     });
 
     // The pre-check gives the clear error; the WHERE closes the window where
@@ -6849,6 +8749,7 @@ describe("availability writes on archived assets (issue #382)", () => {
         id: "a1",
         organizationId: "org-1",
         availableToBook: false,
+        userId: "user-1",
       })
     ).rejects.toMatchObject({ title: "Asset is archived", status: 400 });
   });
@@ -6872,23 +8773,229 @@ describe("availability writes on archived assets (issue #382)", () => {
         id: "a1",
         organizationId: "org-1",
         availableToBook: false,
+        userId: "user-1",
       })
     ).rejects.not.toMatchObject({ title: "Asset is archived" });
   });
 
   it("skips assets archived after the bulk check", async () => {
+    // why: the before-state read inside the transaction; both assets are
+    // bookable, so both are candidates for the change.
+    vitest.mocked(db.asset.findMany).mockResolvedValueOnce([
+      { id: "a1", availableToBook: true },
+      { id: "a2", availableToBook: true },
+    ] as never);
+
     await bulkMarkAvailability({
+      userId: "user-1",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       organizationId: "org-1",
       assetIds: ["a1", "a2"],
       type: "unavailable",
       settings: {} as never,
     });
 
+    // Both the read that picks the rows and the write leave archived rows out.
+    expect(db.asset.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ archivedAt: null }),
+      })
+    );
     expect(db.asset.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({ archivedAt: null }),
       })
     );
+  });
+});
+
+describe("available for bookings: activity trail", () => {
+  beforeEach(() => {
+    vitest.clearAllMocks();
+  });
+
+  /** The note's actor link for the user the tests act as. */
+  const actorLink = '{% link to="/settings/team/users/user-1" text="Sam" /%}';
+
+  /** Stubs the acting user, read once to build the note's actor link. */
+  function stubActor() {
+    // why: the note names the actor by display name, read from the user table.
+    vitest.mocked(db.user.findFirst).mockResolvedValueOnce({
+      firstName: "Samantha",
+      lastName: "Jones",
+      displayName: "Sam",
+    } as never);
+  }
+
+  it.each([
+    { from: false, to: true, word: "available" },
+    { from: true, to: false, word: "unavailable" },
+  ])(
+    "records one note and one event when the switch goes from $from to $to",
+    async ({ from, to, word }) => {
+      stubActor();
+      // why: the before-read inside the transaction; the asset holds `from`.
+      vitest
+        .mocked(db.asset.findUnique)
+        .mockResolvedValueOnce({ availableToBook: from } as never);
+
+      await updateAssetBookingAvailability({
+        id: "a1",
+        organizationId: "org-1",
+        availableToBook: to,
+        userId: "user-1",
+      });
+
+      expect(db.asset.update).toHaveBeenCalledWith({
+        where: { id: "a1", organizationId: "org-1", archivedAt: null },
+        data: { availableToBook: to },
+      });
+      expect(createNote).toHaveBeenCalledTimes(1);
+      expect(createNote).toHaveBeenCalledWith(
+        {
+          content: `${actorLink} marked the asset as ${word} for bookings.`,
+          type: "UPDATE",
+          userId: "user-1",
+          assetId: "a1",
+          organizationId: "org-1",
+        },
+        // The transaction client: the note commits with the change.
+        expect.anything()
+      );
+      expect(recordEvent).toHaveBeenCalledTimes(1);
+      expect(recordEvent).toHaveBeenCalledWith(
+        {
+          organizationId: "org-1",
+          actorUserId: "user-1",
+          action: "ASSET_AVAILABLE_TO_BOOK_CHANGED",
+          entityType: "ASSET",
+          entityId: "a1",
+          assetId: "a1",
+          field: "availableToBook",
+          fromValue: from,
+          toValue: to,
+        },
+        expect.anything()
+      );
+    }
+  );
+
+  it("writes no note and no event when the switch is set to the value it holds", async () => {
+    stubActor();
+    // why: the before-read inside the transaction; already available.
+    vitest
+      .mocked(db.asset.findUnique)
+      .mockResolvedValueOnce({ availableToBook: true } as never);
+
+    await updateAssetBookingAvailability({
+      id: "a1",
+      organizationId: "org-1",
+      availableToBook: true,
+      userId: "user-1",
+    });
+
+    expect(createNote).not.toHaveBeenCalled();
+    expect(recordEvent).not.toHaveBeenCalled();
+  });
+
+  it("writes no note and no event when the asset is archived after the pre-check", async () => {
+    stubActor();
+    // why: the before-read inside the transaction excludes archived rows, so
+    // an asset archived after the pre-check reads back as missing.
+    vitest.mocked(db.asset.findUnique).mockResolvedValueOnce(null);
+
+    await updateAssetBookingAvailability({
+      id: "a1",
+      organizationId: "org-1",
+      availableToBook: true,
+      userId: "user-1",
+    });
+
+    expect(db.asset.findUnique).toHaveBeenCalledWith({
+      where: { id: "a1", organizationId: "org-1", archivedAt: null },
+      select: { availableToBook: true },
+    });
+    expect(createNote).not.toHaveBeenCalled();
+    expect(recordEvent).not.toHaveBeenCalled();
+  });
+
+  it("records one note and one event per asset the bulk action actually changes", async () => {
+    stubActor();
+    // why: the before-state read inside the transaction. a2 is already
+    // available, so marking the selection available changes a1 and a3 only.
+    vitest.mocked(db.asset.findMany).mockResolvedValueOnce([
+      { id: "a1", availableToBook: false },
+      { id: "a2", availableToBook: true },
+      { id: "a3", availableToBook: false },
+    ] as never);
+
+    await bulkMarkAvailability({
+      userId: "user-1",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
+      organizationId: "org-1",
+      assetIds: ["a1", "a2", "a3"],
+      type: "available",
+      settings: {} as never,
+    });
+
+    expect(db.asset.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: { in: ["a1", "a3"] },
+        organizationId: "org-1",
+        archivedAt: null,
+      },
+      data: { availableToBook: true },
+    });
+    expect(recordEvents).toHaveBeenCalledTimes(1);
+    expect(vitest.mocked(recordEvents).mock.calls[0]).toEqual([
+      ["a1", "a3"].map((assetId) => ({
+        organizationId: "org-1",
+        actorUserId: "user-1",
+        action: "ASSET_AVAILABLE_TO_BOOK_CHANGED",
+        entityType: "ASSET",
+        entityId: assetId,
+        assetId,
+        field: "availableToBook",
+        fromValue: false,
+        toValue: true,
+      })),
+      expect.anything(),
+    ]);
+    expect(createNotes).toHaveBeenCalledTimes(1);
+    expect(createNotes).toHaveBeenCalledWith(
+      {
+        content: `${actorLink} marked the asset as available for bookings.`,
+        type: "UPDATE",
+        userId: "user-1",
+        assetIds: ["a1", "a3"],
+        organizationId: "org-1",
+      },
+      expect.anything()
+    );
+  });
+
+  it("writes nothing when every selected asset already holds the value", async () => {
+    stubActor();
+    // why: the before-state read inside the transaction; already unavailable.
+    vitest
+      .mocked(db.asset.findMany)
+      .mockResolvedValueOnce([{ id: "a1", availableToBook: false }] as never);
+
+    await bulkMarkAvailability({
+      userId: "user-1",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
+      organizationId: "org-1",
+      assetIds: ["a1"],
+      type: "unavailable",
+      settings: {} as never,
+    });
+
+    expect(db.asset.updateMany).not.toHaveBeenCalled();
+    expect(recordEvents).not.toHaveBeenCalled();
+    expect(createNotes).not.toHaveBeenCalled();
   });
 });
 
@@ -6921,6 +9028,8 @@ describe("bulk archive / reinstate — upstream errors", () => {
           organizationId: "org-1",
           assetIds: ["a1"],
           settings: {} as never,
+          lastAuditDateAccess: "hidden",
+          bookableScope: null,
         })
       ).rejects.toMatchObject({
         message: "That filter can't be applied.",
@@ -7283,6 +9392,9 @@ describe("bulk custody paths — kit-derived custody guard", () => {
     // the guard below can see it, and by then the evidence is gone — nothing
     // downstream can tell the two cases apart.
     await bulkCheckInAssets({
+      custodySearchScope: "all",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       custodyAssign: "anyone",
       assetIds: ["asset-1", "asset-2"],
@@ -7303,6 +9415,9 @@ describe("bulk custody paths — kit-derived custody guard", () => {
 
     await expect(
       bulkCheckInAssets({
+        custodySearchScope: "all",
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
         userId: "user-1",
         custodyAssign: "anyone",
         assetIds: ["asset-1", "asset-2"],
@@ -7342,6 +9457,9 @@ describe("bulk custody paths — kit-derived custody guard", () => {
     });
 
     await bulkCheckOutAssets({
+      custodySearchScope: "all",
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       allowedTeamMemberIds: "all" as const,
       userId: "user-1",
       assetIds: ["asset-1"],
@@ -7355,6 +9473,77 @@ describe("bulk custody paths — kit-derived custody guard", () => {
     expect(db.custody.deleteMany).toHaveBeenCalledWith({
       where: { assetId: { in: ["asset-1"] }, kitCustodyId: null },
     });
+  });
+});
+
+describe("bulkUpdateAssetLocation, quantity-tracked assets in the selection", () => {
+  beforeEach(() => {
+    vitest.clearAllMocks();
+    // why: one INDIVIDUAL and one QUANTITY_TRACKED asset is the smallest
+    // selection where "skip the pool" and "refuse the list" differ.
+    (db.asset.findMany as ReturnType<typeof vitest.fn>).mockResolvedValue([
+      {
+        id: "asset-individual",
+        title: "Tripod",
+        type: AssetType.INDIVIDUAL,
+        quantity: null,
+        assetLocations: [],
+        assetKits: [],
+      },
+      {
+        id: "asset-qty",
+        title: "Gaffer tape",
+        type: AssetType.QUANTITY_TRACKED,
+        quantity: 100,
+        assetLocations: [],
+        assetKits: [],
+      },
+    ]);
+    // why: the destination is resolved through an org-scoped lookup before
+    // anything is written.
+    (db.location.findFirst as ReturnType<typeof vitest.fn>).mockResolvedValue({
+      id: "loc-new",
+      name: "New Location",
+      organizationId: "org-1",
+    });
+    // why: the placement writes run inside the transaction, so its body has
+    // to run against the same mocked delegates.
+    (db.$transaction as ReturnType<typeof vitest.fn>).mockImplementation(
+      (callback: (tx: unknown) => unknown) => callback(db)
+    );
+  });
+
+  const move = (quantityTracked?: "skip" | "refuse") =>
+    bulkUpdateAssetLocation({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
+      userId: "user-1",
+      assetIds: ["asset-individual", "asset-qty"],
+      organizationId: "org-1",
+      newLocationId: "loc-new",
+      settings: ASSET_INDEX_SETTINGS,
+      ...(quantityTracked ? { quantityTracked } : {}),
+    });
+
+  it("refuses the whole list when asked to, and moves nothing", async () => {
+    // The message names the asset: a caller may show it as its only
+    // feedback, with no way to mark the row.
+    await expect(move("refuse")).rejects.toMatchObject({
+      status: 400,
+      message:
+        "1 quantity-tracked asset can't be moved this way, so no assets were moved: Gaffer tape. Remove it from the list, then set its placements, with a quantity per location, on the asset page.",
+    });
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("skips them, moves the rest and reports how many it skipped by default", async () => {
+    // The count is what lets a caller tell the user: the asset index dialog
+    // cannot see quantity-tracked assets on pages it has not loaded.
+    await expect(move()).resolves.toEqual({
+      success: true,
+      skippedQuantityTracked: 1,
+    });
+    expect(db.$transaction).toHaveBeenCalled();
   });
 });
 
@@ -7414,11 +9603,9 @@ describe("bulkUpdateAssetLocation — location activity notes", () => {
       (callback: (tx: unknown) => unknown) => callback(db)
     );
 
-    const { createSystemLocationNote } = await import(
-      "~/modules/location-note/service.server"
-    );
-
     await bulkUpdateAssetLocation({
+      lastAuditDateAccess: "hidden",
+      bookableScope: null,
       userId: "user-1",
       assetIds: ["asset-individual", "asset-qty"],
       organizationId: "org-1",
@@ -7426,14 +9613,328 @@ describe("bulkUpdateAssetLocation — location activity notes", () => {
       settings: ASSET_INDEX_SETTINGS,
     });
 
-    const contents = (
-      createSystemLocationNote as ReturnType<typeof vitest.fn>
-    ).mock.calls.map((c) => (c[0] as { content: string }).content);
+    const rows = (
+      db.locationNote.createMany as ReturnType<typeof vitest.fn>
+    ).mock.calls.flatMap(([args]) =>
+      args.data.map((row: { locationId: string; content: string }) => [
+        row.locationId,
+        row.content,
+      ])
+    );
+    const john = '{% link to="/settings/team/users/user-1" text="John Doe" /%}';
+    const tripod = '{% link to="/assets/asset-individual" text="Tripod" /%}';
+    const oldLoc = '{% link to="/locations/loc-old" text="Old Location" /%}';
+    const newLoc = '{% link to="/locations/loc-new" text="New Location" /%}';
+    expect(rows).toEqual([
+      [
+        "loc-new",
+        `${john} added ${tripod} to ${newLoc}. Moved from ${oldLoc}.`,
+      ],
+      [
+        "loc-old",
+        `${john} removed ${tripod} from ${oldLoc}. Moved to ${newLoc}.`,
+      ],
+    ]);
+  });
+});
 
-    expect(contents.length).toBeGreaterThan(0);
-    for (const content of contents) {
-      expect(content).toContain("asset-individual");
-      expect(content).not.toContain("asset-qty");
-    }
+describe("bulkUpdateAssetMinQuantity", () => {
+  const mockAssetFindMany = db.asset.findMany as ReturnType<typeof vitest.fn>;
+  const mockAssetUpdateMany = db.asset.updateMany as ReturnType<
+    typeof vitest.fn
+  >;
+  const mockRecordEvents = recordEvents as ReturnType<typeof vitest.fn>;
+  const mockLowStock = checkAndNotifyLowStock as ReturnType<typeof vitest.fn>;
+  const mockSyncMarkers = syncLowStockMarkers as ReturnType<typeof vitest.fn>;
+
+  beforeEach(() => {
+    vitest.clearAllMocks();
+    mockAssetUpdateMany.mockResolvedValue({ count: 2 });
+  });
+
+  /** Args every case shares; `settings` is only read by the mocked resolver. */
+  const args = {
+    organizationId: "org-1",
+    userId: "user-1",
+    settings: {} as never,
+    lastAuditDateAccess: "hidden" as const,
+    bookableScope: null,
+  };
+
+  it("only asks the database for QUANTITY_TRACKED assets in the caller's org", async () => {
+    // why: the org scope is the IDOR guard for every id used downstream, and
+    // the type filter is what makes a mixed selection safe to submit, the
+    // dialog is reachable from a list containing individually-tracked assets.
+    mockAssetFindMany.mockResolvedValue([]);
+
+    await bulkUpdateAssetMinQuantity({
+      ...args,
+      assetIds: ["asset-1"],
+      minQuantity: 5,
+    });
+
+    expect(mockAssetFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: "org-1",
+          type: "QUANTITY_TRACKED",
+        }),
+      })
+    );
+  });
+
+  it("writes and emits ASSET_MIN_QUANTITY_CHANGED only for rows that change", async () => {
+    mockAssetFindMany.mockResolvedValue([
+      { id: "asset-1", minQuantity: null }, // null -> 5, changes
+      { id: "asset-2", minQuantity: 5 }, // already 5, no-op
+    ]);
+
+    await bulkUpdateAssetMinQuantity({
+      ...args,
+      assetIds: ["asset-1", "asset-2"],
+      minQuantity: 5,
+    });
+
+    expect(mockAssetUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: { in: ["asset-1"] } },
+        data: { minQuantity: 5 },
+      })
+    );
+    expect(mockRecordEvents.mock.calls[0][0]).toEqual([
+      expect.objectContaining({
+        action: "ASSET_MIN_QUANTITY_CHANGED",
+        entityId: "asset-1",
+        field: "minQuantity",
+        fromValue: null,
+        toValue: 5,
+      }),
+    ]);
+  });
+
+  it("does not write at all when nothing would change", async () => {
+    // why: re-applying the same threshold is a normal accident on a bulk
+    // action, and it must not fill the activity feed with no-op entries.
+    mockAssetFindMany.mockResolvedValue([{ id: "asset-1", minQuantity: 5 }]);
+
+    await bulkUpdateAssetMinQuantity({
+      ...args,
+      assetIds: ["asset-1"],
+      minQuantity: 5,
+    });
+
+    expect(mockAssetUpdateMany).not.toHaveBeenCalled();
+    expect(mockRecordEvents).not.toHaveBeenCalled();
+  });
+
+  it("clears the threshold when passed null", async () => {
+    mockAssetFindMany.mockResolvedValue([{ id: "asset-1", minQuantity: 5 }]);
+
+    await bulkUpdateAssetMinQuantity({
+      ...args,
+      assetIds: ["asset-1"],
+      minQuantity: null,
+    });
+
+    expect(mockAssetUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { minQuantity: null } })
+    );
+  });
+
+  it("reconciles every changed asset's low-stock marker in one silent call", async () => {
+    // why: this is the guard against a mailbox flood and a timeout. The
+    // per-asset notifier emails the owner AND every admin and costs several
+    // queries per asset, so a threshold set across a large catalogue must
+    // neither mail anyone nor run once per asset. The marker still has to be
+    // updated, or the next stock movement fires the alert we meant to suppress.
+    mockAssetFindMany.mockResolvedValue([
+      { id: "asset-1", minQuantity: null },
+      { id: "asset-2", minQuantity: 3 },
+      { id: "asset-3", minQuantity: 8 },
+    ]);
+
+    await bulkUpdateAssetMinQuantity({
+      ...args,
+      assetIds: ["asset-1", "asset-2", "asset-3"],
+      minQuantity: 5,
+    });
+
+    expect(mockLowStock).not.toHaveBeenCalled();
+    expect(mockSyncMarkers).toHaveBeenCalledTimes(1);
+    expect(mockSyncMarkers).toHaveBeenCalledWith({
+      assetIds: ["asset-1", "asset-2", "asset-3"],
+      organizationId: "org-1",
+    });
+  });
+
+  it("does not reconcile markers when nothing changed", async () => {
+    mockAssetFindMany.mockResolvedValue([{ id: "asset-1", minQuantity: 5 }]);
+
+    await bulkUpdateAssetMinQuantity({
+      ...args,
+      assetIds: ["asset-1"],
+      minQuantity: 5,
+    });
+
+    expect(mockSyncMarkers).not.toHaveBeenCalled();
+  });
+
+  it("passes a deliberate refusal through with its own message", async () => {
+    // why: the route shows `error.message`. Wrapping a 400 (archived assets in
+    // the selection, say) in the generic 500 hid how to fix the selection.
+    const refusal = new ShelfError({
+      cause: null,
+      message: "Some selected assets are archived.",
+      status: 400,
+      label: "Assets",
+    });
+    (db.asset.count as ReturnType<typeof vitest.fn>).mockRejectedValueOnce(
+      refusal
+    );
+
+    await expect(
+      bulkUpdateAssetMinQuantity({
+        ...args,
+        assetIds: ["asset-1"],
+        minQuantity: 5,
+      })
+    ).rejects.toMatchObject({
+      message: "Some selected assets are archived.",
+      status: 400,
+    });
+  });
+
+  it("returns 0 when the selection held nothing to change", () => {
+    // why: the route builds its confirmation from this number. Returning a
+    // truthy value regardless is what let it claim "reorder point set" for a
+    // selection of individually-tracked assets, where nothing was written.
+    mockAssetFindMany.mockResolvedValue([]);
+
+    return expect(
+      bulkUpdateAssetMinQuantity({
+        organizationId: "org-1",
+        userId: "user-1",
+        settings: {} as never,
+        lastAuditDateAccess: "hidden",
+        bookableScope: null,
+        assetIds: ["asset-1"],
+        minQuantity: 5,
+      })
+    ).resolves.toBe(0);
+  });
+});
+
+describe("getAdvancedPaginatedAndFilterableAssets - lastAuditDate gating", () => {
+  // why: the advanced index runs as one raw query; capturing the SQL it sends
+  // is the only way to prove which parts reach the database without a real DB.
+  const queryRawMock = vi.mocked(db.$queryRaw);
+
+  const columns = (visible: boolean) => [
+    { name: "lastAuditDate", visible, position: 0 },
+  ];
+
+  const settingsWith = (visible: boolean): AssetIndexSettings => ({
+    ...ASSET_INDEX_SETTINGS,
+    mode: "ADVANCED",
+    columns: columns(visible),
+  });
+
+  const auditFilter: Filter = {
+    name: "lastAuditDate",
+    type: "date",
+    operator: "before",
+    value: "2026-01-01",
+  };
+
+  /** Runs the loader function and returns the SQL text it sent to the db. */
+  async function runAndCaptureSql(
+    args: Partial<Parameters<typeof getAdvancedPaginatedAndFilterableAssets>[0]>
+  ) {
+    await getAdvancedPaginatedAndFilterableAssets({
+      custodySearchScope: "all",
+      request: new Request("http://localhost/assets"),
+      organizationId: "org-1",
+      settings: settingsWith(true),
+      filters: "sortBy=lastAuditDate%3Aasc",
+      preParsedFilters: [auditFilter],
+      ...args,
+    });
+    const query = queryRawMock.mock.calls[0][0] as unknown as {
+      strings: string[];
+    };
+    return query.strings.join("?");
+  }
+
+  beforeEach(() => {
+    queryRawMock
+      .mockReset()
+      .mockResolvedValue([{ total_count: 0, assets: [] }]);
+  });
+
+  it("drops lastAuditDate filter and sort when hidden", async () => {
+    const sql = await runAndCaptureSql({ lastAuditDateAccess: "hidden" });
+    expect(sql).not.toContain('"completedAt"');
+  });
+
+  it("drops lastAuditDate filter and sort when locked", async () => {
+    const sql = await runAndCaptureSql({ lastAuditDateAccess: "locked" });
+    expect(sql).not.toContain('"completedAt"');
+  });
+
+  it("queries lastAuditDate when available and visible", async () => {
+    const sql = await runAndCaptureSql({ lastAuditDateAccess: "available" });
+    expect(sql).toContain('"completedAt"');
+  });
+
+  it("skips the projection when the column is hidden in settings", async () => {
+    const sql = await runAndCaptureSql({
+      lastAuditDateAccess: "available",
+      settings: settingsWith(false),
+      filters: "",
+      preParsedFilters: [],
+    });
+    expect(sql).not.toContain('"completedAt"');
+  });
+
+  it("computes the date for hidden columns with includeHiddenColumns", async () => {
+    const sql = await runAndCaptureSql({
+      lastAuditDateAccess: "available",
+      settings: settingsWith(false),
+      includeHiddenColumns: true,
+      filters: "",
+      preParsedFilters: [],
+    });
+    expect(sql).toContain('"completedAt"');
+  });
+});
+
+describe("getAdvancedPaginatedAndFilterableAssets - unknown filter value", () => {
+  beforeEach(() => {
+    vi.mocked(db.$queryRaw).mockClear();
+  });
+
+  it("rethrows the filter's 400 with its own message", async () => {
+    const statusFilter: Filter = {
+      name: "status",
+      type: "enum",
+      operator: "is",
+      value: "ARCHIVED",
+    };
+
+    const error = await getAdvancedPaginatedAndFilterableAssets({
+      custodySearchScope: "all",
+      request: new Request("http://localhost/assets"),
+      organizationId: "org-1",
+      settings: { ...ASSET_INDEX_SETTINGS, mode: "ADVANCED" },
+      filters: "status=is%3AARCHIVED",
+      preParsedFilters: [statusFilter],
+    }).catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(ShelfError);
+    expect(error).toMatchObject({
+      status: 400,
+      message: expect.stringContaining('Unknown status "ARCHIVED"'),
+    });
+    expect(db.$queryRaw).not.toHaveBeenCalled();
   });
 });

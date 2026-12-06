@@ -22,6 +22,7 @@
 import { OrganizationRoles } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { removeDepartedMemberFromOpenAudits } from "~/modules/audit/departed-assignees.server";
 import { revokeAccessToOrganization } from "./service.server";
 
 // @vitest-environment node
@@ -50,6 +51,12 @@ const dbMock = vi.hoisted(() => {
 // why: isolating the guard from the database; the assertion is that the
 // destructive write never happens
 vi.mock("~/database/db.server", () => ({ db: dbMock }));
+
+// why: taking a removed member off open audits is pinned by its own tests;
+// this suite's database mock has no audit tables.
+vi.mock("~/modules/audit/departed-assignees.server", () => ({
+  removeDepartedMemberFromOpenAudits: vi.fn().mockResolvedValue([]),
+}));
 
 describe("revokeAccessToOrganization — owner protection", () => {
   beforeEach(() => {
@@ -188,16 +195,111 @@ describe("revokeAccessToOrganization — owner protection", () => {
     expect(dbMock.user.update).toHaveBeenCalled();
   });
 
-  it("still revokes a user whose membership row is missing", async () => {
-    // Defensive: a missing row must not become a silent block on revocation
+  it("refuses with 404 and writes nothing for a user who is not a member of the workspace", async () => {
+    dbMock.userOrganization.findFirst.mockResolvedValue(null);
+
+    await expect(
+      revokeAccessToOrganization({
+        userId: "non-member",
+        organizationId: "org-1",
+        actorOwnsWorkspace: true,
+      })
+    ).rejects.toMatchObject({ status: 404, shouldBeCaptured: false });
+
+    // Neither the user row nor any team member link may be touched.
+    expect(dbMock.teamMember.findMany).not.toHaveBeenCalled();
+    expect(dbMock.userOrganization.deleteMany).not.toHaveBeenCalled();
+    expect(dbMock.user.update).not.toHaveBeenCalled();
+  });
+
+  it("refuses with 404 when the membership is removed between the first read and the lock", async () => {
+    dbMock.userOrganization.findFirst
+      .mockResolvedValueOnce({ roles: [OrganizationRoles.BASE] })
+      .mockResolvedValueOnce(null);
+
+    await expect(
+      revokeAccessToOrganization({
+        userId: "removed-user",
+        organizationId: "org-1",
+        actorOwnsWorkspace: true,
+      })
+    ).rejects.toMatchObject({ status: 404 });
+
+    expect(dbMock.user.update).not.toHaveBeenCalled();
+  });
+
+  it("clears the team member links of a missing membership when the caller allows it", async () => {
+    // System callers (SCIM, account deletion) converge on "no access", so a
+    // membership that is already gone still has its links cleared.
     dbMock.userOrganization.findFirst.mockResolvedValue(null);
     dbMock.userOrganization.deleteMany.mockResolvedValue({ count: 0 });
 
     await revokeAccessToOrganization({
-      userId: "ghost-user",
+      userId: "gone-user",
+      organizationId: "org-1",
+      allowMissingMembership: true,
+    });
+
+    expect(dbMock.teamMember.findMany).toHaveBeenCalledWith({
+      where: { userId: "gone-user", organizationId: "org-1" },
+      select: { id: true },
+    });
+    expect(dbMock.user.update).toHaveBeenCalled();
+  });
+  it("takes the member off open audits inside the revoking transaction, naming the actor", async () => {
+    dbMock.userOrganization.findFirst.mockResolvedValue({
+      roles: [OrganizationRoles.BASE],
+    });
+
+    await revokeAccessToOrganization({
+      userId: "user-1",
+      organizationId: "org-1",
+      actorUserId: "admin-1",
+    });
+
+    // dbMock is the transaction client here.
+    expect(removeDepartedMemberFromOpenAudits).toHaveBeenCalledWith(dbMock, {
+      userId: "user-1",
+      organizationId: "org-1",
+      actorUserId: "admin-1",
+    });
+    // After the membership is gone, so the cleanup sees the final state.
+    expect(
+      vi.mocked(removeDepartedMemberFromOpenAudits).mock.invocationCallOrder[0]
+    ).toBeGreaterThan(
+      dbMock.userOrganization.deleteMany.mock.invocationCallOrder[0]
+    );
+  });
+
+  it("gives the revoking transaction a 15s budget", async () => {
+    dbMock.userOrganization.findFirst.mockResolvedValue({
+      roles: [OrganizationRoles.BASE],
+    });
+
+    await revokeAccessToOrganization({
+      userId: "user-1",
       organizationId: "org-1",
     });
 
-    expect(dbMock.user.update).toHaveBeenCalled();
+    // Room to wait out audit transactions share-locking this membership.
+    expect(dbMock.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+      timeout: 15_000,
+    });
+  });
+
+  it("records a system revocation with no actor", async () => {
+    dbMock.userOrganization.findFirst.mockResolvedValue({
+      roles: [OrganizationRoles.BASE],
+    });
+
+    await revokeAccessToOrganization({
+      userId: "user-1",
+      organizationId: "org-1",
+    });
+
+    expect(removeDepartedMemberFromOpenAudits).toHaveBeenCalledWith(
+      dbMock,
+      expect.objectContaining({ actorUserId: null })
+    );
   });
 });

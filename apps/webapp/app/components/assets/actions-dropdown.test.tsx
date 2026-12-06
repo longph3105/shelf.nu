@@ -13,20 +13,29 @@
  *   the request (`assertNotKitMembers`) and the menu says so before the click.
  *   A quantity-tracked asset in a kit keeps its quantity custody action,
  *   because the units outside every kit can still be handed over on their own.
+ * - "Update location" stays enabled while the asset is checked out. A booking
+ *   owns status and custody, not location, and no server path refuses the
+ *   move. A kit member stays disabled, because its kit owns its location.
+ * - A Manager edits the asset (Edit, Update location) only while "Managers can
+ *   edit assets" is on, and never sees Delete: the switch adds `asset:update`,
+ *   not `asset:delete`.
  *
  * @see {@link file://./actions-dropdown.tsx}
  * @see {@link file://./../../modules/asset/utils.ts} isIndividualKitMember
  */
+import type { ReactNode } from "react";
 import { OrganizationRoles } from "@prisma/client";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { withWorkspaceGrants } from "~/utils/permissions/member-roles";
 import ActionsDropdown from "./actions-dropdown";
 
 /** The caller each suite renders as: roles for the matrix, access for reach. */
 const caller = vi.hoisted(() => ({
   roles: [] as string[],
   assign: "anyone" as "anyone" | "self" | "none",
+  workspaceType: "TEAM" as "TEAM" | "PERSONAL",
 }));
 
 /** The asset the route loader returns for the current render. */
@@ -74,6 +83,12 @@ vi.mock("~/hooks/use-organization-roles", () => ({
   useOrganizationRoles: () => caller.roles,
 }));
 
+// why: the workspace type hides "Report an issue" in a Personal workspace;
+// the real hook reads the `_layout` loader, which is not mounted here.
+vi.mock("~/hooks/use-current-organization", () => ({
+  useCurrentOrganization: () => ({ type: caller.workspaceType }),
+}));
+
 // why: drives `assignsSelfOnly`; the real hook reads the `_layout` loader.
 vi.mock("~/hooks/use-role-access", () => ({
   useRoleAccess: () => ({ custody: { assign: caller.assign } }),
@@ -87,8 +102,11 @@ vi.mock("~/hooks/use-user-data", () => ({
 
 // why: these items and dialogs each bring their own fetchers and loaders, and
 // nothing here asserts on them. The relink dialog also pulls in the QR/barcode
-// scanner, which touches canvas APIs Happy DOM does not implement.
-vi.mock("./delete-asset", () => ({ DeleteAsset: () => null }));
+// scanner, which touches canvas APIs Happy DOM does not implement. The delete
+// dialog renders only the trigger the menu hands it, which is the menu item.
+vi.mock("./delete-asset", () => ({
+  DeleteAsset: ({ trigger }: { trigger: ReactNode }) => trigger,
+}));
 vi.mock("./update-gps-coordinates-form", () => ({
   UpdateGpsCoordinatesForm: () => null,
 }));
@@ -97,6 +115,12 @@ vi.mock("./quantity-custody-dialog", () => ({
 }));
 vi.mock("./quick-adjust-dialog", () => ({ QuickAdjustDialog: () => null }));
 vi.mock("./relink-qr-code-dialog", () => ({ default: () => null }));
+// why: the report dialog brings its own fetcher form; here the question is
+// only whether the menu row opens it
+vi.mock("./report-problem-dialog", () => ({
+  ReportProblemDialog: ({ open }: { open: boolean }) =>
+    open ? <div role="dialog" aria-label="Report an issue dialog" /> : null,
+}));
 vi.mock("../asset-reminder/set-or-edit-reminder-dialog", () => ({
   default: () => null,
 }));
@@ -157,6 +181,19 @@ describe("ActionsDropdown: custody-only caller (SELF_SERVICE)", () => {
 });
 
 describe("ActionsDropdown: custody of kit members", () => {
+  it("explains the actions a kit in use disables", () => {
+    caller.roles = [OrganizationRoles.ADMIN];
+    renderMenu({
+      assetKits: [
+        { kit: { id: "kit-1", name: "Camera Kit", status: "CHECKED_OUT" } },
+      ],
+    });
+
+    expect(
+      screen.getByText(/disabled due to the asset being part of a kit/i)
+    ).toBeInTheDocument();
+  });
+
   beforeEach(() => {
     // An admin sees every item.
     caller.roles = [OrganizationRoles.ADMIN];
@@ -201,5 +238,172 @@ describe("ActionsDropdown: custody of kit members", () => {
     expect(item).toHaveAccessibleDescription(
       /location is managed by its parent kit/i
     );
+  });
+});
+
+describe("ActionsDropdown: location of a checked-out asset", () => {
+  beforeEach(() => {
+    caller.roles = [OrganizationRoles.ADMIN];
+    caller.assign = "anyone";
+  });
+
+  it("keeps Update location enabled for a checked-out asset", () => {
+    renderMenu({ status: "CHECKED_OUT" });
+
+    const item = screen.getByRole("link", { name: /update location/i });
+    // A bare `disabled` renders the attribute, a reasoned one `aria-disabled`.
+    expect(item).not.toHaveAttribute("disabled");
+    expect(item).not.toHaveAttribute("aria-disabled");
+    expect(item).toHaveAttribute("href", "/overview/update-location");
+  });
+
+  it("keeps Manage placements enabled for a checked-out quantity-tracked asset", () => {
+    renderMenu({
+      status: "CHECKED_OUT",
+      type: "QUANTITY_TRACKED",
+      quantity: 10,
+    });
+
+    const item = screen.getByRole("link", { name: /manage placements/i });
+    expect(item).not.toHaveAttribute("disabled");
+    expect(item).not.toHaveAttribute("aria-disabled");
+    expect(item).toHaveAttribute("href", "/overview/manage-placements");
+  });
+
+  it("still disables Update location for a checked-out kit member, pointing at the kit", () => {
+    renderMenu({ status: "CHECKED_OUT", assetKits: IN_CAMERA_KIT });
+
+    const item = screen.getByRole("link", { name: /update location/i });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    expect(item).toHaveAccessibleDescription(
+      /location is managed by its parent kit/i
+    );
+  });
+});
+
+describe('ActionsDropdown: a Manager under "Managers can edit assets"', () => {
+  beforeEach(() => {
+    caller.assign = "anyone";
+  });
+
+  it("offers a Manager Edit and Update location but not Delete once the switch is on", () => {
+    caller.roles = withWorkspaceGrants([OrganizationRoles.MANAGER], {
+      managersCanEditAssets: true,
+    });
+
+    renderMenu();
+
+    expect(screen.getByRole("link", { name: "Edit" })).toHaveAttribute(
+      "href",
+      "/edit"
+    );
+    expect(
+      screen.getByRole("link", { name: "Update location" })
+    ).toHaveAttribute("href", "/overview/update-location");
+    expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+  });
+
+  it("offers a Manager neither Edit nor Update location while the switch is off", () => {
+    caller.roles = withWorkspaceGrants([OrganizationRoles.MANAGER], {
+      managersCanEditAssets: false,
+    });
+
+    renderMenu();
+
+    expect(screen.queryByRole("link", { name: "Edit" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Update location" })).toBeNull();
+  });
+
+  it("offers an Administrator Delete", () => {
+    caller.roles = withWorkspaceGrants([OrganizationRoles.ADMIN], {
+      managersCanEditAssets: true,
+    });
+
+    renderMenu();
+
+    expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
+  });
+});
+
+describe("ActionsDropdown: Base member", () => {
+  beforeEach(() => {
+    caller.roles = [OrganizationRoles.BASE];
+    caller.assign = "none";
+  });
+
+  /** Every row the open menu offers, by its accessible name. */
+  function menuRows() {
+    return [
+      ...screen.queryAllByRole("button"),
+      ...screen.queryAllByRole("link"),
+    ]
+      .map((row) => row.textContent?.trim() ?? "")
+      .filter((name) => name && !/^actions/i.test(name));
+  }
+
+  it("offers only Report an issue, plus the mobile Close button", () => {
+    renderMenu();
+
+    expect(menuRows().sort()).toEqual(["Close", "Report an issue"]);
+  });
+
+  it("opens the report dialog from the row", () => {
+    renderMenu();
+
+    fireEvent.click(screen.getByRole("button", { name: /report an issue/i }));
+
+    expect(
+      screen.getByRole("dialog", { name: "Report an issue dialog" })
+    ).toBeInTheDocument();
+  });
+
+  it("shows no notice about a kit that holds actions it does not have", () => {
+    renderMenu({
+      assetKits: [
+        { kit: { id: "kit-1", name: "Camera Kit", status: "CHECKED_OUT" } },
+      ],
+    });
+
+    expect(
+      screen.queryByText(/disabled due to the asset being part of a kit/i)
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows no notice about disabled actions it does not have", () => {
+    renderMenu({ status: "CHECKED_OUT" });
+
+    expect(
+      screen.queryByText(/some actions are disabled/i)
+    ).not.toBeInTheDocument();
+  });
+
+  it("disables Report an issue on an archived asset, with the reason", () => {
+    renderMenu({ archivedAt: new Date() } as Partial<typeof baseAsset>);
+
+    const item = screen.getByRole("button", { name: /report an issue/i });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+describe("ActionsDropdown: Personal workspace", () => {
+  beforeEach(() => {
+    // The one person in a Personal workspace is its owner.
+    caller.roles = [OrganizationRoles.OWNER];
+    caller.assign = "anyone";
+    caller.workspaceType = "PERSONAL";
+  });
+
+  afterEach(() => {
+    caller.workspaceType = "TEAM";
+  });
+
+  it("does not offer Report an issue, since there is no one else to report to", () => {
+    renderMenu();
+
+    expect(
+      screen.queryByRole("button", { name: /report an issue/i })
+    ).not.toBeInTheDocument();
+    // The owner's own actions are unchanged.
+    expect(screen.getByRole("link", { name: /^edit$/i })).toBeTruthy();
   });
 });

@@ -3,10 +3,13 @@ import type {
   TimeFormatPreference,
   WeekStartPreference,
 } from "@shelf/datetime";
+import type { AuditPhotoCaptureSource } from "@shelf/labels";
+import type { FieldLinkTitles } from "@shelf/links";
 import type {
   CustodySourceEntry,
   CustodySourceOption,
 } from "@shelf/quantity-control";
+import type { NotificationPreferences } from "../push/preferences";
 
 // ── Types ──────────────────────────────────────────────
 
@@ -25,6 +28,11 @@ export type Organization = {
    */
   auditsEnabled: boolean;
   /**
+   * ISO currency code for the workspace. Absent on servers older than the
+   * field, so callers fall back rather than rendering an empty prefix.
+   */
+  currency?: string;
+  /**
    * The workspace's visibility toggles for restricted roles, from
    * `/api/mobile/me`. Each widens what one role may SEE (bookings or custody),
    * never what it may change. Absent on servers older than this field; the app
@@ -34,6 +42,23 @@ export type Organization = {
   baseUserCanSeeBookings?: boolean;
   selfServiceCanSeeCustody?: boolean;
   baseUserCanSeeCustody?: boolean;
+  /**
+   * Owner-only permission switch from `/api/mobile/me`: when true, Managers may
+   * add and edit assets and kits, update locations and link codes. Pass the
+   * organization to `userHasPermission` so entry points follow it. Absent on
+   * older servers; read as `false`, which only ever under-offers.
+   */
+  managersCanEditAssets?: boolean;
+  /**
+   * From `/api/mobile/me`: `true` when the mobile API refuses requests in this
+   * workspace (a lapsed Team plan, or switched off by a Shelf admin). Absent on
+   * older servers, which refuse nothing; read it through `isWorkspaceInactive`.
+   */
+  inactive?: boolean;
+  /** Why the workspace is inactive, or `null` when it is active. */
+  inactiveReason?: "lapsed" | "disabled" | null;
+  /** The server's text for an inactive workspace, or `null` when it is active. */
+  inactiveMessage?: string | null;
 };
 
 export type MeResponse = {
@@ -404,14 +429,40 @@ export type AssetDetail = {
       type: string;
       helpText: string | null;
       active: boolean;
+      /** Absent on servers older than the Link format. */
+      format?: MobileCustomFieldFormat;
     };
   }[];
+  /**
+   * Page titles and names people gave the links in this asset's values,
+   * keyed by custom field id. The server keys them because this app's URL
+   * implementation cannot reproduce link keys for every host. A chip whose
+   * field has no entry reads what the URL alone says.
+   *
+   * Mirrors `fieldLinkTitles` of
+   * apps/webapp/app/routes/api+/mobile+/assets.$assetId.ts. Absent on older
+   * servers.
+   */
+  fieldLinkTitles?: FieldLinkTitles;
   /**
    * Aggregated per-status quantity slices for QUANTITY_TRACKED assets.
    * Optional + nullable: absent on pre-quantity servers, `null` for INDIVIDUAL
    * assets or QUANTITY_TRACKED assets with no activity. See type docs.
    */
   quantityBreakdown?: AssetQuantityBreakdown | null;
+  /**
+   * Units free to hand over right now, the figure the web labels "Free now":
+   * total minus custody, units in kits and units out. Reservations are NOT
+   * subtracted.
+   *
+   * Mirrors the `freeNow` field of
+   * apps/webapp/app/routes/api+/mobile+/assets.$assetId.ts, which reads the
+   * availability engine (`getAssetQuantityRows` in
+   * apps/webapp/app/modules/asset/quantity-breakdown.server.ts). Sent for every
+   * QUANTITY_TRACKED asset, even when `quantityBreakdown` is null; `null` for
+   * INDIVIDUAL assets; absent on older servers. See `resolveFreeNowFigure`.
+   */
+  freeNow?: number | null;
   /**
    * Number of custody holders hidden from the caller for privacy (e.g.
    * self-service users only see their own rows). When > 0 the detail screen
@@ -729,6 +780,11 @@ export type LocationsResponse = {
   perPage?: number;
   totalCount?: number;
   totalPages?: number;
+  /**
+   * Set only on requests sent without `page` and `perPage`: true when the
+   * server's 1000-row cap cut the list, so `locations` is not every location.
+   */
+  truncated?: boolean;
 };
 
 export type CustodyResponse = {
@@ -795,12 +851,17 @@ export type UpdateImageResponse = {
 
 /**
  * Response of the three mobile bulk endpoints (bulk-assign-custody,
- * bulk-release-custody, bulk-update-location). Mixed selections skip
- * QUANTITY_TRACKED assets server-side and report the count via
- * `skippedQuantityTracked`; selections that are 100% quantity-tracked
- * surface as an error envelope instead (never a skip count). For every
- * other eligibility rule the client-side blockers (lib/batch-blockers.ts)
- * keep batches clean before submit.
+ * bulk-release-custody, bulk-update-location).
+ *
+ * The two custody endpoints skip QUANTITY_TRACKED assets in a mixed selection
+ * and report the count via `skippedQuantityTracked`; a selection that is 100%
+ * quantity-tracked surfaces as an error envelope instead (never a skip count).
+ *
+ * bulk-update-location never skips: a list holding a QUANTITY_TRACKED asset is
+ * refused with an error envelope that names the assets, and no assets move.
+ *
+ * For every other eligibility rule the client-side blockers
+ * (lib/batch-blockers.ts) keep batches clean before submit.
  */
 export type BulkActionResponse = {
   success: boolean;
@@ -1122,6 +1183,34 @@ export type BookingDetail = {
    */
   hasAlreadyBookedAssets?: boolean;
   /**
+   * True while this reservation request awaits a decision (the workspace
+   * requires approval for a role and the booking has no `approvedAt`).
+   * Optional for rolling-deploy safety: an older server omits it, and absent
+   * must read as `false` so nothing is hidden.
+   */
+  isPendingApproval?: boolean;
+  /**
+   * Whether this caller may approve the pending request: the server's
+   * `booking:approve` answer (Owner, Administrator, Manager), false unless
+   * {@link isPendingApproval}. The booking screen offers "Approve request"
+   * only when true; the approve endpoint enforces the permission on its own.
+   * Absent on an older server.
+   */
+  canApprove?: boolean;
+  /**
+   * The request version this screen shows (the booking plus everything it
+   * holds), sent back with Approve so a request that changed since is
+   * refused. Present only with `canApprove`; absent on an older server.
+   */
+  requestVersion?: string | null;
+  /**
+   * True on a DRAFT whose reservation by this caller would wait for approval
+   * (workspace requires it, and the caller's role is one whose reservations
+   * do). The screen then words Reserve as a request. Absent on an older
+   * server, which reads as a plain reservation.
+   */
+  reservationNeedsApproval?: boolean;
+  /**
    * Segmented lifecycle progress (Booked / Partial / Fully out / Returned),
    * computed server-side by the SAME shared helper the web booking overview
    * uses, so the mobile progress bar shows identical numbers to web. `null` /
@@ -1201,8 +1290,21 @@ export type BookingDetailResponse = {
     canEdit?: boolean;
     canCancel: boolean;
     canArchive: boolean;
+    /**
+     * Whether the caller may discard this draft (archive a DRAFT): offered to
+     * members who may archive but not delete. Optional: servers that predate
+     * the flag omit it, and an absent flag hides the action.
+     */
+    canDiscardDraft?: boolean;
     canDuplicate: boolean;
     canDelete: boolean;
+    /**
+     * Whether the caller may extend this booking (ONGOING or OVERDUE, the
+     * extend permission, and one they write). Optional: servers that predate
+     * the flag omit it and have no extend endpoint, so an absent flag hides
+     * the action.
+     */
+    canExtend?: boolean;
   };
   /**
    * Pools on this booking that check-out must ask "Where do the units come
@@ -1265,11 +1367,30 @@ export type BookingMutationResponse = {
     status: BookingStatus;
   };
   /**
+   * Reserve only: whether the reservation became a request waiting for
+   * approval, decided by the write itself. Absent on other mutations and on
+   * servers that predate it.
+   */
+  isPendingApproval?: boolean;
+  /**
    * Duplicate only: how many archived assets the server left out of the copy
    * (archived assets cannot be booked). Absent on other mutations and on
    * servers that predate archiving.
    */
   droppedArchivedCount?: number;
+  /**
+   * Duplicate only: models the copy reserved fewer units of than the source
+   * had open, because the dates have fewer free or, when `failed`, because the
+   * reservation could not be written. Absent on other mutations and on servers
+   * that predate copying reservations.
+   */
+  reducedModelReservations?: {
+    assetModelId: string;
+    assetModelName: string;
+    requested: number;
+    reserved: number;
+    failed?: boolean;
+  }[];
 };
 
 /**
@@ -1299,6 +1420,27 @@ export type UpdateBookingPayload = {
   custodianTeamMemberId: string;
   description?: string;
   tags?: string[];
+};
+
+/**
+ * Payload for `POST /api/mobile/bookings/extend`. `endDate` is a wall clock in
+ * `yyyy-MM-dd'T'HH:mm` (no offset), read in `timeZone`, the preference zone the
+ * picker edits in.
+ */
+export type ExtendBookingPayload = {
+  bookingId: string;
+  endDate: string;
+  timeZone: string;
+};
+
+/** Response of the extend endpoint. `to` is the stored end, an ISO instant. */
+export type ExtendBookingResponse = {
+  booking: {
+    id: string;
+    name: string;
+    status: BookingStatus;
+    to: string;
+  };
 };
 
 /**
@@ -1400,13 +1542,19 @@ export type AvailableKitsResponse = {
  * A bookable asset model in the book-by-model picker, with how many units are
  * free to reserve in the booking's window. `available` = total − in-custody −
  * reserved (concrete + via other model requests). Server-computed; the app
- * caps the reserve input at `available` + the amount already fulfilled.
+ * caps the reserve input with `modelReservationBounds`.
  */
 export type AvailableModel = {
   id: string;
   name: string;
   total: number;
   available: number;
+  /**
+   * Units of this model the booking already holds by name, outside custody.
+   * They come out of the same pool as the reservation. Optional because a
+   * server older than this field does not send it; treat missing as 0.
+   */
+  namedNotInCustody?: number;
   inCustody: number;
   reservedConcrete: number;
   reservedViaRequest: number;
@@ -1497,6 +1645,15 @@ export type AuditExpectedAsset = {
   name: string;
   auditAssetId: string;
   /**
+   * Units expected and counted on this row. Both null for an individual
+   * asset; `foundQuantity` null until counted. Absent on servers that predate
+   * audit counts.
+   */
+  expectedQuantity?: number | null;
+  foundQuantity?: number | null;
+  /** `Asset.unitOfMeasure`, for labelling the counts. */
+  unitOfMeasure?: string | null;
+  /**
    * Evidence recorded against this asset, whether or not anyone scanned it —
    * a note or photo can be attached to an expected asset directly.
    *
@@ -1561,6 +1718,15 @@ export type AuditScanData = {
    * Absent on servers that predate archiving.
    */
   archivedAt?: string | null;
+  /**
+   * Units expected and counted on this row. Both null for an individual
+   * asset; `foundQuantity` null until counted. Absent on servers that predate
+   * audit counts.
+   */
+  expectedQuantity?: number | null;
+  foundQuantity?: number | null;
+  /** `Asset.unitOfMeasure`, for labelling the counts. */
+  unitOfMeasure?: string | null;
 };
 
 export type AuditDetailResponse = {
@@ -1632,6 +1798,10 @@ export type AuditEvidenceImage = {
   /** Always populated — the server falls back to `imageUrl`. */
   thumbnailUrl: string;
   description: string | null;
+  /** When the photo was taken (from its EXIF), ISO; null when unknown. */
+  capturedAt: string | null;
+  /** How the photo reached Shelf; null when unknown. */
+  captureSource: AuditPhotoCaptureSource | null;
   createdAt: string;
   authorName: string | null;
   authorImage: string | null;
@@ -1676,6 +1846,9 @@ export type RecordScanResponse = {
   auditAssetId: string | null;
   foundAssetCount: number;
   unexpectedAssetCount: number;
+  /** The row's counts after this scan. Absent on servers without audit counts. */
+  expectedQuantity?: number | null;
+  foundQuantity?: number | null;
 };
 
 /**
@@ -1861,6 +2034,19 @@ export type MobileCustomFieldType =
   | "AMOUNT"
   | "OPTION";
 
+/**
+ * How a TEXT custom field's value is read. `LINK` fields hold one web link:
+ * the server refuses any other value with a 400 whose message the edit
+ * screens show. `PLAIN` is every other field, of any type.
+ *
+ * Mirrors the `CustomFieldFormat` enum in
+ * packages/database/prisma/schema.prisma, sent by
+ * apps/webapp/app/routes/api+/mobile+/custom-fields.ts and
+ * apps/webapp/app/routes/api+/mobile+/assets.$assetId.ts. The link rule
+ * itself is shared, not mirrored: both apps read it from `@shelf/links`.
+ */
+export type MobileCustomFieldFormat = "PLAIN" | "LINK";
+
 export type MobileCustomFieldDefinition = {
   id: string;
   name: string;
@@ -1868,6 +2054,8 @@ export type MobileCustomFieldDefinition = {
   helpText: string | null;
   required: boolean;
   options: string[] | null;
+  /** Absent on servers older than the Link format: read as `PLAIN`. */
+  format?: MobileCustomFieldFormat;
 };
 
 /**
@@ -1999,4 +2187,45 @@ export type AssetBookingsResponse = {
   perPage: number;
   totalCount: number;
   totalPages: number;
+};
+
+// ── Push notifications ─────────────────────────────────
+
+/**
+ * Body of `POST /api/mobile/push-token`: this device, for the signed-in
+ * person. Repeating it refreshes the server's `lastSeenAt`, and a token
+ * another person registered moves to the caller.
+ *
+ * @see {@link file://../../../webapp/app/routes/api+/mobile+/push-token.ts}
+ */
+export type RegisterPushTokenPayload = {
+  /** The `ExponentPushToken[...]` string from `getExpoPushTokenAsync`. */
+  token: string;
+  platform: "IOS" | "ANDROID";
+  /** `expo-device` model name, at most 120 characters; null when unknown. */
+  deviceName: string | null;
+  /** This build's version, at most 20 characters; null when unknown. */
+  appVersion: string | null;
+};
+
+/** Answer of both `POST` and `DELETE /api/mobile/push-token`. */
+export type PushTokenResponse = { ok: true };
+
+/**
+ * Answer of `GET /api/mobile/notification-preferences`.
+ *
+ * @see {@link file://../../../webapp/app/routes/api+/mobile+/notification-preferences.ts}
+ */
+export type NotificationPreferencesResponse = {
+  /** The four switches; all on for someone who never changed them. */
+  preferences: NotificationPreferences;
+  /** Whether any of the caller's workspaces' plans include push. */
+  pushAvailable: boolean;
+  /** Ids of the caller's workspaces whose plans include push. */
+  organizationsWithPush: string[];
+};
+
+/** Answer of `PUT /api/mobile/notification-preferences`: all four switches. */
+export type UpdateNotificationPreferencesResponse = {
+  preferences: NotificationPreferences;
 };

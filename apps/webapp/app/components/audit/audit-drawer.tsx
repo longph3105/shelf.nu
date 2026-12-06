@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -10,9 +11,12 @@ import { useAtomValue, useSetAtom } from "jotai";
 import { useFetcher } from "react-router";
 import { z } from "zod";
 import {
+  auditCountPromptAtom,
+  auditCountsAtom,
   auditSessionAtom,
   clearScannedItemsAtom,
   auditAssetMetaAtom,
+  mergeAuditCountsAtom,
   lastDuplicateScanAtom,
   removeMultipleScannedItemsAtom,
   removeScannedItemAtom,
@@ -23,10 +27,18 @@ import {
 } from "~/atoms/qr-scanner";
 import { buildAuditBlockers } from "~/components/audit/audit-blockers";
 import {
+  hasUnsavedCounts,
+  recountPromptFor,
+} from "~/components/audit/audit-count-flow";
+import {
   getPendingAuditAssets,
   renderAuditPendingRows,
   renderAuditScannedRows,
 } from "~/components/audit/audit-item-row";
+import {
+  refusedRemovalMessage,
+  reloadWouldLoseWork,
+} from "~/components/audit/audit-remove-scan";
 import CompleteAuditDialog from "~/components/audit/complete-audit-dialog";
 import {
   createBlockers,
@@ -37,6 +49,8 @@ import { ScanItemGroup } from "~/components/scanner/drawer/scan-item-group";
 import { Button } from "~/components/shared/button";
 import { Progress } from "~/components/shared/progress";
 import { Spinner } from "~/components/shared/spinner";
+import type { AuditUnitTotals } from "~/modules/audit/quantity";
+import { totalAuditUnits } from "~/modules/audit/quantity";
 import type { AssetFromQr } from "~/routes/api+/get-scanned-item.$qrId";
 import {
   countDeletedExpectedScans,
@@ -95,12 +109,16 @@ type AuditDrawerProps = {
  */
 function AuditDrawerFooter({
   disabled,
+  disabledReason,
   auditName,
   portalContainer,
   stats,
+  units,
   expanded,
 }: {
   disabled: boolean;
+  /** Why completion is disabled, for the open dialog to show. */
+  disabledReason: string | null;
   auditName: string;
   portalContainer?: HTMLElement;
   stats: {
@@ -109,6 +127,8 @@ function AuditDrawerFooter({
     missingCount: number;
     unexpectedCount: number;
   };
+  /** Unit totals for the summary; null when the audit has no quantity rows. */
+  units: AuditUnitTotals | null;
   expanded: boolean;
 }) {
   return (
@@ -125,9 +145,13 @@ function AuditDrawerFooter({
       {/* Complete Audit dialog trigger */}
       <CompleteAuditDialog
         disabled={disabled}
+        disabledReason={disabledReason}
         auditName={auditName}
         portalContainer={portalContainer}
+        // The scan route's client action reads the intent from the URL.
+        intentInActionUrl
         stats={stats}
+        units={units}
       />
     </div>
   );
@@ -145,6 +169,8 @@ type AuditDrawerTitleProps = {
   unexpectedCount: number;
   /** Count of resolved scans still being persisted to the database. */
   pendingScanCount: number;
+  /** Unit totals of the expected quantity-tracked assets, null when there are none. */
+  units: AuditUnitTotals | null;
 };
 
 /**
@@ -161,6 +187,7 @@ function AuditDrawerTitle({
   totalExpected,
   unexpectedCount,
   pendingScanCount,
+  units,
 }: AuditDrawerTitleProps) {
   return (
     <div className="text-right">
@@ -168,6 +195,19 @@ function AuditDrawerTitle({
         Audit: {contextName} • {foundCount}/{totalExpected} found
         {unexpectedCount > 0 && ` • ${unexpectedCount} unexpected`}
       </span>
+      {units ? (
+        <span className="block text-xs text-gray-500">
+          Units counted:{" "}
+          {units.quantityRows > 0
+            ? `${units.foundUnits}/${units.expectedUnits}`
+            : null}
+          {units.uncountedRows > 0 && ` • ${units.uncountedRows} not counted`}
+          {units.unexpectedRows > 0 &&
+            `${units.quantityRows > 0 ? " • " : ""}${
+              units.unexpectedUnits
+            } not on the list`}
+        </span>
+      ) : null}
       {pendingScanCount > 0 ? (
         <span className="flex items-center gap-1.5 text-xs text-gray-500">
           Saving scans: {pendingScanCount} remaining
@@ -338,10 +378,41 @@ export default function AuditDrawer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [duplicateScan]);
   const auditAssetMeta = useAtomValue(auditAssetMetaAtom);
+  const auditCounts = useAtomValue(auditCountsAtom);
+  const mergeAuditCounts = useSetAtom(mergeAuditCountsAtom);
+  const setCountPrompt = useSetAtom(auditCountPromptAtom);
   const clearList = useSetAtom(clearScannedItemsAtom);
   const removeItem = useSetAtom(removeScannedItemAtom);
   const removeItemsFromList = useSetAtom(removeMultipleScannedItemsAtom);
   const removeScanFetcher = useFetcher();
+  // The server's reason when it refused a removal: the list may be out of
+  // date until the page is reloaded. It belongs to the list on screen, so a
+  // change of audit (which rebuilds the list from the server) clears it.
+  const [removeRefusal, setRemoveRefusal] = useState<string | null>(null);
+  useEffect(() => {
+    setRemoveRefusal(null);
+  }, [auditSession?.id]);
+  // The audit the last removal was sent for, and the last answer read, so an
+  // answer is read once and only shown on the audit that sent the removal. A
+  // new removal replaces the fetcher's request, so the answer read here is
+  // always the last removal's.
+  const removalAuditIdRef = useRef<string | undefined>(undefined);
+  const readRemoveAnswerRef = useRef<unknown>(undefined);
+  const removeAnswer = removeScanFetcher.data;
+  useEffect(() => {
+    if (
+      removeScanFetcher.state !== "idle" ||
+      removeAnswer === undefined ||
+      removeAnswer === readRemoveAnswerRef.current
+    ) {
+      return;
+    }
+    readRemoveAnswerRef.current = removeAnswer;
+    const message = refusedRemovalMessage(removeAnswer);
+    if (message && removalAuditIdRef.current === auditSession?.id) {
+      setRemoveRefusal(message);
+    }
+  }, [removeScanFetcher.state, removeAnswer, auditSession?.id]);
 
   // Show location when the audit is not already scoped to a specific location
   const showLocation = contextLabel.toLowerCase() !== "location";
@@ -428,6 +499,54 @@ export default function AuditDrawer({
     ]
   );
 
+  // Units across the expected quantity-tracked assets. A row counts as found
+  // only once scanned here, so a count left from a removed scan is ignored.
+  const units = useMemo(
+    () =>
+      totalAuditUnits([
+        ...expectedAssets.map((asset) => ({
+          expected: true,
+          // A finished audit's unscanned row counts 0 found, not "not counted".
+          status: asset.rowStatus,
+          expectedQuantity: auditCounts[asset.id]?.expectedQuantity ?? null,
+          // A row scanned here, or saved by another auditor (the loader's
+          // FOUND), carries its count; a removed scan's count is ignored.
+          foundQuantity:
+            scannedAssetIds.has(asset.id) || asset.rowStatus === "FOUND"
+              ? auditCounts[asset.id]?.foundQuantity ?? null
+              : null,
+        })),
+        // Scanned pools that are not on the list, as the overview and the
+        // receipt count them.
+        ...[...scannedAssetIds]
+          .filter((assetId) => !expectedAssetIds.has(assetId))
+          .map((assetId) => ({
+            expected: false,
+            expectedQuantity: auditCounts[assetId]?.expectedQuantity ?? null,
+            foundQuantity: auditCounts[assetId]?.foundQuantity ?? null,
+          })),
+      ]),
+    [expectedAssets, expectedAssetIds, auditCounts, scannedAssetIds]
+  );
+
+  /** Opens the count dialog to correct a scanned quantity-tracked row. */
+  const handleEditCount = useCallback(
+    (qrId: string) => {
+      const data = items[qrId]?.data;
+      const assetId = data?.id;
+      if (!assetId) return;
+      const prompt = recountPromptFor({
+        assetId,
+        qrId,
+        assetTitle: data && "title" in data ? data.title : "Asset",
+        auditCounts,
+        expectedAssetIds,
+      });
+      if (prompt) setCountPrompt(prompt);
+    },
+    [items, auditCounts, expectedAssetIds, setCountPrompt]
+  );
+
   const formData = useMemo(() => {
     if (!auditSession) return {};
     return {
@@ -450,6 +569,7 @@ export default function AuditDrawer({
         totalExpected={stats.totalExpected}
         unexpectedCount={stats.unexpectedCount}
         pendingScanCount={pendingScanCount}
+        units={units}
       />
     );
   }, [
@@ -457,6 +577,7 @@ export default function AuditDrawer({
     contextName,
     auditSession,
     pendingScanCount,
+    units,
     stats.foundCount,
     stats.totalExpected,
     stats.unexpectedCount,
@@ -512,17 +633,38 @@ export default function AuditDrawer({
         formData.append("assetId", scannedItem.data.id);
         formData.append("qrId", qrId);
 
+        removalAuditIdRef.current = auditSession.id;
         void removeScanFetcher.submit(formData, {
           method: "post",
           action: `/audits/${auditSession.id}/scan`,
         });
 
         onScanRemoved?.(scannedItem.data.id);
+
+        // The server clears the row's count with the scan.
+        const count = auditCounts[scannedItem.data.id];
+        if (count) {
+          mergeAuditCounts({
+            [scannedItem.data.id]: {
+              ...count,
+              foundQuantity: null,
+              unsaved: false,
+            },
+          });
+        }
       }
 
       removeItem(qrId);
     },
-    [auditSession, items, onScanRemoved, removeItem, removeScanFetcher]
+    [
+      auditSession,
+      auditCounts,
+      items,
+      mergeAuditCounts,
+      onScanRemoved,
+      removeItem,
+      removeScanFetcher,
+    ]
   );
 
   /**
@@ -542,6 +684,8 @@ export default function AuditDrawer({
       expectedAssetIds,
       auditAssetMeta,
       showLocation,
+      auditCounts,
+      onEditCount: handleEditCount,
     };
     const scannedCount = Object.keys(items).length;
     const pendingCount = getPendingAuditAssets({
@@ -570,10 +714,19 @@ export default function AuditDrawer({
     );
   };
 
-  // Completing with nothing scanned is legal — it marks every expected asset
+  // Completing with nothing scanned is legal: it marks every expected asset
   // missing. The CompleteAuditDialog this drawer submits through states that
   // outcome before anything is committed, so the button itself stays enabled.
-  const shouldDisableSubmit = hasBlockers || !auditSession;
+  //
+  // A count the auditor entered but the server has not saved yet also holds
+  // completion: completing first would print the previous count. So does a
+  // refused removal: the list may be out of date, and the completion would
+  // confirm its totals. A reload clears it.
+  const shouldDisableSubmit =
+    hasBlockers ||
+    !auditSession ||
+    removeRefusal !== null ||
+    hasUnsavedCounts(auditCounts, scannedAssetIds);
 
   return (
     <ConfigurableDrawer
@@ -605,19 +758,82 @@ export default function AuditDrawer({
       // Larger collapsed height to fit first item with larger header
       collapsedHeight={193}
       form={(expanded) => (
-        <AuditDrawerFooter
-          disabled={shouldDisableSubmit}
-          auditName={auditSession?.name || ""}
-          portalContainer={portalContainer}
-          stats={{
-            expectedCount: stats.totalExpected,
-            foundCount: stats.foundCount,
-            missingCount: stats.missingCount,
-            unexpectedCount: stats.unexpectedCount,
-          }}
-          expanded={expanded}
-        />
+        <>
+          {removeRefusal ? (
+            <RemoveRefusalNotice
+              message={removeRefusal}
+              unsavedWork={
+                removeScanFetcher.state !== "idle" ||
+                reloadWouldLoseWork({
+                  pendingScanCount,
+                  items,
+                  auditCounts,
+                  listedAssetIds: scannedAssetIds,
+                })
+              }
+            />
+          ) : null}
+          <AuditDrawerFooter
+            disabled={shouldDisableSubmit}
+            disabledReason={
+              removeRefusal
+                ? `The server refused to remove a scan: ${removeRefusal} Reload to see the audit as it is before you complete it.`
+                : null
+            }
+            auditName={auditSession?.name || ""}
+            portalContainer={portalContainer}
+            stats={{
+              expectedCount: stats.totalExpected,
+              foundCount: stats.foundCount,
+              missingCount: stats.missingCount,
+              unexpectedCount: stats.unexpectedCount,
+            }}
+            units={units}
+            expanded={expanded}
+          />
+        </>
       )}
     />
+  );
+}
+
+/**
+ * Says the server refused a removal, so the list may be out of date, and
+ * offers a reload to show the audit as the server holds it. Reload is never
+ * disabled: when work is still on its way to the server, the notice says a
+ * reload now drops it, and the operator decides.
+ *
+ * @param props.message - The server's reason
+ * @param props.unsavedWork - Whether a reload now would drop work not saved
+ *   yet (a lookup, a scan, a count, or a removal still waiting)
+ */
+function RemoveRefusalNotice({
+  message,
+  unsavedWork,
+}: {
+  message: string;
+  unsavedWork: boolean;
+}) {
+  return (
+    <div
+      role="alert"
+      className="mx-3 mt-2 rounded border border-warning-300 bg-warning-25 px-3 py-2 text-[13px] text-warning-800"
+    >
+      <p className="font-semibold">The server refused to remove a scan.</p>
+      <p>
+        {message} The list may be out of date until you reload.
+        {unsavedWork
+          ? " Some scans or counts are not saved yet: wait for them, or a reload now drops them."
+          : null}{" "}
+        <Button
+          type="button"
+          variant="link"
+          onClick={() => window.location.reload()}
+          className="inline text-[13px] font-semibold text-warning-800 underline"
+        >
+          Reload
+        </Button>
+      </p>
+    </div>
   );
 }

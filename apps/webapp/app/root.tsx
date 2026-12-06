@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import type { User } from "@prisma/client";
 import nProgressStyles from "nprogress/nprogress.css?url";
 import type {
@@ -17,12 +17,15 @@ import {
   useLoaderData,
   useRouteLoaderData,
 } from "react-router";
+// Side effect: sets the app-wide default zod messages on server and client.
+import "./utils/zod-config";
 import { ErrorContent } from "./components/errors";
 import BlockInteractions from "./components/layout/maintenance-mode";
 import { SidebarTrigger } from "./components/layout/sidebar/sidebar";
 import { Clarity } from "./components/marketing/clarity";
 import { CloudflareWebAnalytics } from "./components/marketing/cloudflare-web-analytics";
 import { AnimationProvider } from "./components/shared/animation-provider";
+import { Button } from "./components/shared/button";
 import { TooltipProvider } from "./components/shared/tooltip";
 import { config } from "./config/shelf.config";
 import { db } from "./database/db.server";
@@ -47,6 +50,13 @@ import { resolveFormatPrefs } from "./utils/date-format";
 import type { ResolvedFormatPrefs } from "./utils/date-format";
 import { getBrowserEnv, MAINTENANCE_MODE } from "./utils/env";
 import { payload } from "./utils/http.server";
+import {
+  HYDRATION_FAILED_SCREEN_ID,
+  HYDRATION_GATE_STYLES,
+  HYDRATION_RELOAD_ATTRIBUTE,
+  HYDRATION_WATCHDOG_SCRIPT,
+  markHydrated,
+} from "./utils/hydration-watchdog";
 import { useNonce } from "./utils/nonce-provider";
 import { isAdmin } from "./utils/roles.server";
 import { splashScreenLinks } from "./utils/splash-screen-links";
@@ -188,6 +198,12 @@ export function Layout({ children }: { children: ReactNode }) {
     getCookieEnabledServerSnapshot
   );
 
+  // Runs only once hydration has committed, which is what the watchdog in
+  // <head> is waiting for.
+  useEffect(() => {
+    markHydrated();
+  }, []);
+
   return (
     <html lang="en" className="overflow-hidden">
       <head>
@@ -213,6 +229,16 @@ export function Layout({ children }: { children: ReactNode }) {
           // eslint-disable-next-line react/no-danger
           dangerouslySetInnerHTML={{ __html: BROWSER_SUPPORT_CHECK_SCRIPT }}
         />
+        {/* why: runs before any module script so it can see the bundle fail
+            to load, which nothing inside the bundle can. Replaces a spinner
+            that would never resolve with a reload screen. See
+            `utils/hydration-watchdog.ts`. */}
+        <style nonce={nonce}>{HYDRATION_GATE_STYLES}</style>
+        <script
+          nonce={nonce}
+          // eslint-disable-next-line react/no-danger
+          dangerouslySetInnerHTML={{ __html: HYDRATION_WATCHDOG_SCRIPT }}
+        />
         <ClientHintCheck nonce={nonce} />
         <style data-fullcalendar />
         <Meta />
@@ -228,6 +254,27 @@ export function Layout({ children }: { children: ReactNode }) {
             content="Shelf needs a current browser. Please update your browser, or switch to the latest Chrome, Firefox, Edge or Safari."
             icon="x"
           />
+        </div>
+
+        {/* Hidden by the inline gate styles in <head> and revealed when the
+            watchdog there sees the app fail to load. The button is wired by
+            the watchdog, not React, because React never attached here. */}
+        <div id={HYDRATION_FAILED_SCREEN_ID}>
+          <BlockInteractions
+            title="Shelf could not finish loading"
+            content="Part of the app did not download. This is usually a brief network problem, or a firewall or proxy blocking files from this site. Reloading normally fixes it."
+            icon="x"
+          >
+            <Button
+              type="button"
+              variant="primary"
+              width="full"
+              className="mt-8"
+              {...{ [HYDRATION_RELOAD_ATTRIBUTE]: "" }}
+            >
+              Reload
+            </Button>
+          </BlockInteractions>
         </div>
 
         <noscript>

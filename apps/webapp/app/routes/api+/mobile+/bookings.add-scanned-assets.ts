@@ -22,6 +22,7 @@ import {
   buildKitSlicesForBooking,
   countArchivedKitMembers,
 } from "~/modules/booking/service.server";
+import { getClientHint } from "~/utils/client-hints";
 import { makeShelfError, ShelfError } from "~/utils/error";
 import { assertAssetsBelongToOrg } from "~/utils/org-validation.server";
 import {
@@ -30,6 +31,7 @@ import {
 } from "~/utils/permissions/permission.data";
 import { canManageBookingItems } from "~/utils/permissions/role-access";
 import { enforceUserRateLimit } from "~/utils/rate-limit.server";
+import { MAX_LIST_ITEMS } from "~/utils/zod";
 
 /**
  * POST /api/mobile/bookings/add-scanned-assets
@@ -101,8 +103,16 @@ import { enforceUserRateLimit } from "~/utils/rate-limit.server";
 const BodySchema = z
   .object({
     bookingId: z.string().min(1),
-    assetIds: z.array(z.string().min(1)).optional().default([]),
-    kitIds: z.array(z.string().min(1)).optional().default([]),
+    assetIds: z
+      .array(z.string().min(1))
+      .max(MAX_LIST_ITEMS)
+      .optional()
+      .default([]),
+    kitIds: z
+      .array(z.string().min(1))
+      .max(MAX_LIST_ITEMS)
+      .optional()
+      .default([]),
     // Same bounds as the web picker's `quantitiesSchema`: a positive integer
     // per asset id. Non-integers and zero are rejected at the edge rather than
     // reaching the availability guard as a nonsense ask.
@@ -411,10 +421,14 @@ export async function action({ request }: ActionFunctionArgs) {
       quantities,
       // Re-checks the add rule against the locked status inside the write.
       access,
+      // Locale from Accept-Language; the guard reads the user's own date
+      // preferences (by `userId`) for the day a pool refusal names.
+      hints: getClientHint(request),
       inSameTransaction: async (tx) => {
         appliedResizes = await setStandaloneBookedQuantitiesWithinTx(tx, {
           bookingId,
           organizationId,
+          actorUserId: user.id,
           window,
           changes: resizes,
         });

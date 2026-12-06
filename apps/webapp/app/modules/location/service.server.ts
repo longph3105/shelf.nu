@@ -19,7 +19,12 @@ import {
   rehomeCustodyForPlacementChanges,
 } from "~/modules/asset/custody-source.server";
 import { ASSET_MODEL_IMAGE_SELECT } from "~/modules/asset/image-select";
+import { ASSET_SORTING_OPTIONS } from "~/modules/asset/sort-options";
 import { lockAssetsForQuantityUpdate } from "~/modules/consumption-log/quantity-lock.server";
+import {
+  readStockStates,
+  recordStockChanges,
+} from "~/modules/consumption-log/stock-ledger.server";
 import { assetQtyMeta } from "~/utils/asset-quantity";
 import {
   DEFAULT_MAX_IMAGE_UPLOAD_SIZE,
@@ -44,12 +49,13 @@ import { getRedirectUrlFromRequest } from "~/utils/http";
 import { getCurrentSearchParams } from "~/utils/http.server";
 import { id } from "~/utils/id/id.server";
 import { assertUploadedImageContentType } from "~/utils/image-upload.server";
-import { ALL_SELECTED_KEY } from "~/utils/list";
+import { ALL_SELECTED_KEY, resolveListSort } from "~/utils/list";
 import { Logger } from "~/utils/logger";
 import { stripMarkdocDelimiters } from "~/utils/markdoc-sanitize";
 import {
   wrapDescriptionForNote,
   wrapLinkForNote,
+  wrapNameForNote,
   wrapUserLinkForNote,
 } from "~/utils/markdoc-wrappers";
 import { assertAssetsAreNotArchived } from "~/utils/org-validation.server";
@@ -62,7 +68,6 @@ import {
 } from "~/utils/storage.server";
 import {
   formatLocationLink,
-  buildAssetListMarkup,
   buildKitListMarkup,
   LOCATION_SORTING_OPTIONS,
 } from "./utils";
@@ -71,17 +76,21 @@ import {
   getLocationsWhereInput,
 } from "./utils.server";
 import { recordEvent, recordEvents } from "../activity-event/service.server";
+import { getAssetListWhereForSelectAll } from "../asset/list-where.server";
 import type { CreateAssetFromContentImportPayload } from "../asset/types";
 import { getPrimaryLocation } from "../asset/utils";
 import {
   applyArchivedFilter,
-  getAssetsWhereInput,
   getLocationUpdateNoteContent,
   getKitLocationUpdateNoteContent,
 } from "../asset/utils.server";
 import type { ArchivedFilter } from "../asset/utils.server";
 import { getKitsWhereInput } from "../kit/utils.server";
-import { createSystemLocationNote as createSystemLocationActivityNote } from "../location-note/service.server";
+import {
+  createAssetLocationMoveNotes,
+  createSystemLocationNote as createSystemLocationActivityNote,
+} from "../location-note/service.server";
+import type { AssetLocationMove } from "../location-note/service.server";
 import { createNote } from "../note/service.server";
 import { getUserByID } from "../user/service.server";
 
@@ -177,11 +186,23 @@ export async function getLocation(
     /** Assets to be loaded per page with the location */
     perPage?: number;
     search?: string | null;
+    /** Asset sort column. Must be a key of ASSET_SORTING_OPTIONS; falls back to "createdAt". */
     orderBy?: string;
     orderDirection?: "asc" | "desc";
     userOrganizations?: Pick<UserOrganization, "organizationId">[];
     request?: Request;
+    /**
+     * Extra relations to load on the location. Passing it asks for the
+     * location alone: neither the asset page nor the asset count is queried,
+     * and `assets` comes back empty with `totalAssetsWithinLocation` 0.
+     */
     include?: Prisma.LocationInclude;
+    /**
+     * Whether to load a page of the location's assets. `false` keeps the
+     * asset count without the page, for pages that show only the total.
+     * Defaults to `true`; ignored when `include` is passed.
+     */
+    withAssetsPage?: boolean;
     teamMemberIds?: string[] | null;
     /**
      * Which of the location's assets to list by archive state. Pages that
@@ -202,9 +223,17 @@ export async function getLocation(
     orderBy = "createdAt",
     orderDirection,
     include,
+    withAssetsPage = true,
     teamMemberIds,
     archivedFilter = "all",
   } = params;
+
+  const assetSort = resolveListSort({
+    orderBy,
+    orderDirection,
+    allowed: ASSET_SORTING_OPTIONS,
+    fallback: "createdAt",
+  });
 
   try {
     const otherOrganizationIds = userOrganizations?.map(
@@ -304,13 +333,10 @@ export async function getLocation(
     } satisfies Prisma.LocationInclude["parent"];
 
     /**
-     * Assets at a location are queried via the `AssetLocation` pivot —
-     * there is no `Location.assets` relation. We run a separate
-     * `db.asset.findMany` filtered by
-     * `assetLocations: { some: { locationId: id } }` and synthesize the
-     * `assets` array onto the wrapper return below. Consumers that read
-     * `location.assets` from the old shape must read `assets` from the
-     * wrapper return value (e.g.
+     * Placement lives on the `AssetLocation` pivot; `Location` has no
+     * `assets` relation. The location's assets come from a separate
+     * `db.asset.findMany` scoped by `assetLocations` and are returned as
+     * `assets` beside `location` (see
      * `app/routes/_layout+/locations.$locationId.assets.tsx`).
      */
     const locationInclude: Prisma.LocationInclude = include
@@ -323,11 +349,6 @@ export async function getLocation(
       assetLocations: { some: { locationId: id } },
       ...assetsWhere,
     };
-
-    const assetsCountWhere: Prisma.AssetWhereInput = applyArchivedFilter(
-      { assetLocations: { some: { locationId: id } } },
-      archivedFilter
-    );
 
     const [location, totalAssetsWithinLocation, assets] = await Promise.all([
       /** Get the items */
@@ -344,25 +365,31 @@ export async function getLocation(
       }),
 
       /** Count them */
-      db.asset.count({
-        // Follows the archived view so the count matches the list it heads.
-        where: assetsCountWhere,
-      }),
+      include
+        ? Promise.resolve(0)
+        : db.asset.count({
+            // Same where as the list (archived view, search, custodians), so
+            // the count and the pager built on it describe exactly the listed
+            // rows.
+            where: assetsWhereForLocation,
+          }),
 
       /**
-       * Paginated assets placed at this location. Returned alongside
-       * the location so consumers can keep using the existing
-       * `{ location, assets, totalAssetsWithinLocation }` contract
-       * without depending on a `Location.assets` relation (which no
-       * longer exists — placement lives on the `AssetLocation` pivot).
+       * One page of the assets placed at this location, returned as
+       * `assets` in `{ location, assets, totalAssetsWithinLocation }`.
        */
-      include
+      include || !withAssetsPage
         ? Promise.resolve([] as Awaited<ReturnType<typeof db.asset.findMany>>)
         : db.asset.findMany({
             skip,
             take,
             where: assetsWhereForLocation,
-            orderBy: { [orderBy]: orderDirection },
+            // The sort comes from the URL (see resolveListSort); `id` keeps
+            // assets that share a value in one order across pages.
+            orderBy: [
+              { [assetSort.orderBy]: assetSort.orderDirection },
+              { id: "asc" },
+            ],
             include: {
               // Model cover image for assets with no image of their own
               ...ASSET_MODEL_IMAGE_SELECT,
@@ -700,26 +727,14 @@ export async function getLocations(params: {
      */
     const where = getLocationsWhereInput({ organizationId, search });
 
-    /**
-     * orderBy is user-supplied via the URL. Guard against arbitrary values
-     * reaching Prisma by restricting to known sort keys; otherwise fall back
-     * to "createdAt".
-     */
-    const safeOrderBy = Object.prototype.hasOwnProperty.call(
-      LOCATION_SORTING_OPTIONS,
-      orderBy
-    )
-      ? orderBy
-      : "createdAt";
-
-    /**
-     * orderDirection is also user-supplied via the URL (typed at the boundary
-     * but not validated by getParamsValues). Normalize to a safe Prisma sort
-     * order so a malformed value (e.g. "sideways") can't reach Prisma and 500
-     * the index. Anything other than "asc" falls back to "desc".
-     */
-    const safeOrderDirection: Prisma.SortOrder =
-      orderDirection === "asc" ? "asc" : "desc";
+    // The sort column and direction come from the URL (see resolveListSort).
+    const { orderBy: safeOrderBy, orderDirection: safeOrderDirection } =
+      resolveListSort({
+        orderBy,
+        orderDirection,
+        allowed: LOCATION_SORTING_OPTIONS,
+        fallback: "createdAt",
+      });
 
     /**
      * "Number of assets" sorts on a relation count, which requires the
@@ -738,7 +753,9 @@ export async function getLocations(params: {
         skip,
         take,
         where,
-        orderBy: orderByClause,
+        // `id` breaks ties between rows with the same sort key, so a page
+        // boundary never moves between requests.
+        orderBy: [orderByClause, { id: "asc" }],
         include: LOCATION_LIST_INCLUDE,
       }),
 
@@ -757,28 +774,47 @@ export async function getLocations(params: {
   }
 }
 
+/**
+ * Total value of the assets stored at one location.
+ *
+ * Each asset is valued at the units it has HERE, not its whole stock: a pool
+ * of 14 with 10 here and 4 elsewhere is worth 10 units at this location.
+ * Units here follow `getUnitsAtLocation` (`./utils`): every `AssetLocation`
+ * row of the asset at this location (manual and kit-driven) is summed, then
+ * capped at `Asset.quantity`, because a kit slice and a manual placement
+ * describe the same physical units. An INDIVIDUAL asset has one row and
+ * counts as 1.
+ *
+ * @param locationId - The location to value
+ * @param organizationId - The workspace that owns the location; rows outside it are ignored
+ * @returns The total value, 0 when nothing is placed here
+ */
 export async function getLocationTotalValuation({
   locationId,
+  organizationId,
 }: {
   locationId: Location["id"];
+  organizationId: Location["organizationId"];
 }) {
-  // QT-aware: multiplies value × quantity so qty-tracked assets are not silently underreported.
-  // Filter via the `AssetLocation` pivot — there is no `Asset.locationId`.
-  // Prisma's `aggregate({_sum})` cannot express the multiplication, so we drop
-  // to `$queryRaw` and keep the same scope (assets joined to the pivot).
-  // Column is `value` (Asset.valuation is `@map("value")`). COALESCE
-  // mirrors `getAssetTotalValue`. No `::bigint` cast, it truncates floats.
+  // Prisma's `aggregate({_sum})` cannot multiply across the join, hence
+  // `$queryRaw`. Column is `value` (Asset.valuation is `@map("value")`).
+  // No `::bigint` cast, it truncates floats.
   // Archived assets are out of service, so they add nothing to the value
   // stored here, matching the dashboard and the inventory reports.
   const rows = await db.$queryRaw<{ total: number | null }[]>(
     Prisma.sql`
-      SELECT COALESCE(SUM(COALESCE(a.value, 0) * COALESCE(a.quantity, 1)), 0) AS total
-      FROM "Asset" a
-      WHERE a.id IN (
-        SELECT al."assetId" FROM "AssetLocation" al
+      SELECT COALESCE(SUM(
+        COALESCE(a.value, 0) * LEAST(COALESCE(a.quantity, 1), placed.units)
+      ), 0) AS total
+      FROM (
+        SELECT al."assetId", SUM(al."quantity") AS units
+        FROM "AssetLocation" al
         WHERE al."locationId" = ${locationId}
-      )
-      AND a."archivedAt" IS NULL
+        AND al."organizationId" = ${organizationId}
+        GROUP BY al."assetId"
+      ) placed
+      JOIN "Asset" a ON a.id = placed."assetId"
+      WHERE a."archivedAt" IS NULL
     `
   );
 
@@ -1250,16 +1286,17 @@ async function createLocationEditNotes({
     parentId?: string | null;
   };
 }) {
-  // Strips Markdoc delimiters BEFORE escaping markdown emphasis: location name
-  // and address are free-form user input rendered through Markdoc, so escaping
-  // `*_~` alone still lets `{% … %}` through as a live tag.
-  const escape = (v: string) =>
-    `**${stripMarkdocDelimiters(v).replace(/([*_`~])/g, "\\$1")}**`;
+  // Location name and address are free-form user input, so each goes inside
+  // a `name` tag: never bare text, where a URL-shaped value would become a link.
   const changes: string[] = [];
 
   // Name change
   if (next.name !== undefined && next.name !== previous.name) {
-    changes.push(`- **Name:** ${escape(previous.name)} → ${escape(next.name)}`);
+    changes.push(
+      `- **Name:** ${wrapNameForNote(previous.name)} → ${wrapNameForNote(
+        next.name
+      )}`
+    );
   }
 
   // Description change
@@ -1277,8 +1314,8 @@ async function createLocationEditNotes({
     const prev = previous.address?.trim() || null;
     const curr = next.address?.trim() || null;
     if (prev !== curr) {
-      const prevDisplay = prev ? escape(prev) : "*none*";
-      const currDisplay = curr ? escape(curr) : "*none*";
+      const prevDisplay = prev ? wrapNameForNote(prev) : "*none*";
+      const currDisplay = curr ? wrapNameForNote(curr) : "*none*";
       changes.push(`- **Address:** ${prevDisplay} → ${currDisplay}`);
     }
   }
@@ -1288,7 +1325,7 @@ async function createLocationEditNotes({
     const prevParent = previous.parent
       ? wrapLinkForNote(
           `/locations/${previous.parent.id}`,
-          previous.parent.name
+          stripMarkdocDelimiters(previous.parent.name)
         )
       : "*none*";
 
@@ -1299,7 +1336,10 @@ async function createLocationEditNotes({
         select: { id: true, name: true },
       });
       newParentDisplay = newParent
-        ? wrapLinkForNote(`/locations/${newParent.id}`, newParent.name)
+        ? wrapLinkForNote(
+            `/locations/${newParent.id}`,
+            stripMarkdocDelimiters(newParent.name)
+          )
         : "*unknown*";
     }
 
@@ -1659,8 +1699,6 @@ export async function getLocationKits(
     /** Assets to be loaded per page with the location */
     perPage?: number;
     search?: string | null;
-    orderBy?: string;
-    orderDirection?: "asc" | "desc";
     teamMemberIds?: string[] | null;
   }
 ) {
@@ -1670,8 +1708,6 @@ export async function getLocationKits(
     page = 1,
     perPage = 8,
     search,
-    orderBy = "createdAt",
-    orderDirection,
     teamMemberIds,
   } = params;
 
@@ -1723,7 +1759,8 @@ export async function getLocationKits(
         },
         skip,
         take,
-        orderBy: { [orderBy]: orderDirection },
+        // Newest first, like the kits index; the tab offers no sort control.
+        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
       }),
       db.kit.count({ where: kitWhere }),
     ]);
@@ -1913,8 +1950,8 @@ async function createBulkLocationChangeNotes({
         });
       });
 
-    const addedAssets: Array<{ id: string; title: string }> = [];
-    const removedAssetsSummary: Array<{ id: string; title: string }> = [];
+    /** What the location activity log records, one move per changed asset. */
+    const moves: AssetLocationMove[] = [];
 
     // Iterate over the modified assets
     for (const asset of modifiedAssets) {
@@ -1980,92 +2017,19 @@ async function createBulkLocationChangeNotes({
           quantity: affectedQuantity,
         });
 
-        if (isNew && newLocation) {
-          addedAssets.push({ id: asset.id, title: asset.title });
-        }
-
-        if (isRemoving && currentLocation) {
-          removedAssetsSummary.push({ id: asset.id, title: asset.title });
-        }
-      }
-    }
-
-    // Create summary notes on the location's activity log.
-    // why: out of this rule — multi-asset popover, per-asset qty deferred.
-    // The `buildAssetListMarkup` summary renders MANY assets in one
-    // interactive chip; inlining per-asset unit counts here is the same
-    // limitation as the assets_list popover. Per-asset counts land on the
-    // individual asset notes above.
-    const userLink = wrapUserLinkForNote({ ...user, id: userId });
-
-    if (addedAssets.length > 0) {
-      // Group added assets by their previous location for "Moved from" context
-      const byPrevLoc = new Map<string, string>();
-      for (const asset of modifiedAssets) {
-        const prevLoc = getPrimaryLocation(asset);
-        if (assetIds.includes(asset.id) && prevLoc) {
-          byPrevLoc.set(prevLoc.id, prevLoc.name);
-        }
-      }
-      const prevLocLinks = [...byPrevLoc.entries()].map(([id, name]) =>
-        wrapLinkForNote(`/locations/${id}`, name)
-      );
-      const movedFromSuffix =
-        prevLocLinks.length > 0
-          ? ` Moved from ${prevLocLinks.join(", ")}.`
-          : "";
-
-      const content = `${userLink} added ${buildAssetListMarkup(
-        addedAssets,
-        "added"
-      )} to ${formatLocationLink(location)}.${movedFromSuffix}`;
-      await createSystemLocationActivityNote({
-        locationId: location.id,
-        content,
-        userId,
-      });
-
-      // Also create removal notes on previous locations
-      const byPrevLocation = new Map<
-        string,
-        { name: string; assets: typeof addedAssets }
-      >();
-      for (const asset of modifiedAssets) {
-        const prevLoc = getPrimaryLocation(asset);
-        if (!assetIds.includes(asset.id) || !prevLoc) continue;
-        const existing = byPrevLocation.get(prevLoc.id);
-        if (existing) {
-          existing.assets.push({ id: asset.id, title: asset.title });
-        } else {
-          byPrevLocation.set(prevLoc.id, {
-            name: prevLoc.name,
-            assets: [{ id: asset.id, title: asset.title }],
-          });
-        }
-      }
-      for (const [locId, { name, assets: locAssets }] of byPrevLocation) {
-        const prevLocLink = wrapLinkForNote(`/locations/${locId}`, name);
-        const assetMarkup = buildAssetListMarkup(locAssets, "removed");
-        const movedTo = ` Moved to ${formatLocationLink(location)}.`;
-        await createSystemLocationActivityNote({
-          locationId: locId,
-          content: `${userLink} removed ${assetMarkup} from ${prevLocLink}.${movedTo}`,
-          userId,
+        moves.push({
+          asset,
+          from: currentLocation,
+          to: newLocation,
+          quantity: affectedQuantity,
         });
       }
     }
 
-    if (removedAssetsSummary.length > 0) {
-      const content = `${userLink} removed ${buildAssetListMarkup(
-        removedAssetsSummary,
-        "removed"
-      )} from ${formatLocationLink(location)}.`;
-      await createSystemLocationActivityNote({
-        locationId: location.id,
-        content,
-        userId,
-      });
-    }
+    await createAssetLocationMoveNotes({
+      moves,
+      actor: { ...user, id: userId },
+    });
   } catch (cause) {
     throw new ShelfError({
       cause,
@@ -2165,12 +2129,25 @@ export async function updateLocationAssets({
     const hasSelectedAll = assetIds.includes(ALL_SELECTED_KEY);
     if (hasSelectedAll) {
       const searchParams = getCurrentSearchParams(request);
-      const assetsWhere = getAssetsWhereInput({
+      /**
+       * Re-runs the picker list's own query, with the options its loader
+       * (`locations.$locationId.assets.manage-assets.tsx`) passes to
+       * `getPaginatedAndFilterableAssets`, so select-all adds exactly the
+       * assets the picker showed. That list refuses every custodian filter
+       * (`canSeeAllCustody: false` with no user), hence `[]`; it is not
+       * scoped to a role and shows active assets, ignoring low stock.
+       */
+      const assetsWhere = await getAssetListWhereForSelectAll({
         organizationId,
         currentSearchParams: searchParams.toString(),
-        // Location writes are ADMIN/OWNER-only, so the custodian filter
-        // here can never come from a restricted viewer.
-        allowedTeamMemberIds: "all",
+        allowedTeamMemberIds: [],
+        // Updating a location's assets needs `location: update`, which only roles
+        // that see all custody hold, so the search matches every custodian.
+        custodySearchScope: "all",
+        bookableScope: null,
+        locationIdsOverride: undefined,
+        honorArchivedView: false,
+        honorLowStockFilter: false,
       });
 
       const allAssets = await db.asset.findMany({
@@ -2493,6 +2470,11 @@ export async function updateLocationAssets({
         tx,
         lockedPools.map((pool) => ({ id: pool.id, total: pool.quantity ?? 0 }))
       );
+      /** The pools' stock before the writes, for the ledger's MOVE rows. */
+      const stockBefore = await readStockStates(tx, {
+        assetIds: lockedPools.map((pool) => pool.id),
+        organizationId,
+      });
 
       // Drop the prior manual row for each INDIVIDUAL being moved
       // across locations, done BEFORE the createMany below so the
@@ -2652,6 +2634,20 @@ export async function updateLocationAssets({
             removedAssetIds.includes(assetId) ? null : locationId,
         }))
       );
+
+      /**
+       * Totals never change here, so every unit placed at, raised at,
+       * lowered at or removed from this location is a MOVE to or from the
+       * pool's unplaced units.
+       */
+      await recordStockChanges(tx, {
+        organizationId,
+        userId,
+        changes: lockedPools.map((pool) => ({
+          assetId: pool.id,
+          before: stockBefore.get(pool.id),
+        })),
+      });
     });
 
     for (const { assetId, result } of rehomes) {

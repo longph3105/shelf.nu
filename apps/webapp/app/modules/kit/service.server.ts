@@ -29,6 +29,7 @@ import { getSupabaseAdmin } from "~/integrations/supabase/client";
 import { lockAssetsForArchiveGuard } from "~/modules/asset/archive-lock.server";
 import { getPeakReservedUnitsByAsset } from "~/modules/asset/availability-primitives.server";
 import {
+  releaseUnattachedBarcodes,
   updateBarcodes,
   validateBarcodeUniqueness,
 } from "~/modules/barcode/service.server";
@@ -63,13 +64,18 @@ import {
 import { getRedirectUrlFromRequest } from "~/utils/http";
 import { getCurrentSearchParams } from "~/utils/http.server";
 import { id } from "~/utils/id/id.server";
-import { ALL_SELECTED_KEY, getParamsValues } from "~/utils/list";
+import {
+  ALL_SELECTED_KEY,
+  getParamsValues,
+  resolveListSort,
+} from "~/utils/list";
 import { Logger } from "~/utils/logger";
 import { stripMarkdocDelimiters } from "~/utils/markdoc-sanitize";
 import {
   wrapCustodianForNote,
   wrapKitsWithDataForNote,
   wrapLinkForNote,
+  wrapNameForNote,
   wrapUserLinkForNote,
 } from "~/utils/markdoc-wrappers";
 import { oneDayFromNow, threeDaysFromNow } from "~/utils/one-week-from-now";
@@ -92,7 +98,11 @@ import {
   KIT_SELECT_FIELDS_FOR_LIST_ITEMS,
   KITS_INCLUDE_FIELDS,
 } from "./types";
-import { getKitsWhereInput, isOwnKitImagePath } from "./utils.server";
+import {
+  getKitAnAssetLeaves,
+  getKitsWhereInput,
+  isOwnKitImagePath,
+} from "./utils.server";
 import { recordEvent, recordEvents } from "../activity-event/service.server";
 import type { ActivityEventInput } from "../activity-event/types";
 import { resolveAssetIdsForBulkOperation } from "../asset/bulk-operations-helper.server";
@@ -100,15 +110,18 @@ import {
   releaseAssetsToAvailableUnlessCheckedOut,
   setCustodyDrivenAssetStatus,
 } from "../asset/custody-status.server";
+import type { LastAuditDateAccess } from "../asset/last-audit-date-access";
+import type { BookableListScope } from "../asset/list-scope.server";
+import { getAssetListWhereForSelectAll } from "../asset/list-where.server";
 import type {
   MoveAssetKitUnitsArgs,
   MoveUnitsResult,
 } from "../asset/move-units.types";
+import { ASSET_SORTING_OPTIONS } from "../asset/sort-options";
 import type { CreateAssetFromContentImportPayload } from "../asset/types";
 import { getPrimaryLocation } from "../asset/utils";
 import {
   applyArchivedFilter,
-  getAssetsWhereInput,
   getKitLocationUpdateNoteContent,
 } from "../asset/utils.server";
 import type {
@@ -123,8 +136,11 @@ import {
   createSystemBookingNotes,
 } from "../booking-note/service.server";
 import { lockAssetForQuantityUpdate } from "../consumption-log/quantity-lock.server";
-import { getPrimaryCustody, hasCustody } from "../custody/utils";
-import { createSystemLocationNote } from "../location-note/service.server";
+import { hasCustody } from "../custody/utils";
+import {
+  createAssetLocationMoveNotes,
+  createSystemLocationNote,
+} from "../location-note/service.server";
 import {
   createBulkKitChangeNotes,
   createKitMoveNote,
@@ -704,21 +720,24 @@ export async function removeKitSlicesFromPlanningBookings(
   type Group = {
     bookingId: string;
     organizationId: string;
+    kitId: string;
     kitName: string;
-    assetTitles: string[];
+    assets: Array<{ id: string; title: string }>;
   };
   const groups = new Map<string, Group>();
   for (const row of removed) {
     const key = `${row.bookingId}::${row.kitId}`;
+    const asset = { id: row.assetId, title: row.assetTitle };
     const existing = groups.get(key);
     if (existing) {
-      existing.assetTitles.push(row.assetTitle);
+      existing.assets.push(asset);
     } else {
       groups.set(key, {
         bookingId: row.bookingId,
         organizationId: row.organizationId,
+        kitId: row.kitId,
         kitName: row.kitName,
-        assetTitles: [row.assetTitle],
+        assets: [asset],
       });
     }
   }
@@ -732,29 +751,38 @@ export async function removeKitSlicesFromPlanningBookings(
     Array<{ bookingId: string; content: string }>
   >();
   for (const group of groups.values()) {
-    // Asset titles and the kit name are user-supplied and render as literal
-    // text in this Markdoc note.
-    const safeTitles = group.assetTitles.map(stripMarkdocDelimiters);
+    // Asset titles and the kit name are user-supplied, so each goes inside a
+    // tag: a link to the asset or kit page, or a `name` tag for a deleted kit.
+    const assetLinks = group.assets.map((asset) =>
+      wrapLinkForNote(
+        `/assets/${asset.id}`,
+        stripMarkdocDelimiters(asset.title)
+      )
+    );
     const subjects =
-      safeTitles.length === 1
-        ? `**${safeTitles[0]}**`
-        : `**${safeTitles.length} assets** (${safeTitles
-            .map((t) => `*${t}*`)
-            .join(", ")})`;
+      assetLinks.length === 1
+        ? assetLinks[0]
+        : `**${assetLinks.length} assets** (${assetLinks.join(", ")})`;
     // `kit-deleted` names the subjects after the clause, so it takes the bare
     // verb; the membership wording already named them and needs the pronoun.
-    const verb = safeTitles.length === 1 ? "was" : "were";
-    const pronoun = safeTitles.length === 1 ? "it" : "they";
-    const safeKitName = stripMarkdocDelimiters(group.kitName);
+    const verb = assetLinks.length === 1 ? "was" : "were";
+    const pronoun = assetLinks.length === 1 ? "it" : "they";
+    const safeKitName =
+      reason === "kit-deleted" || !group.kitId
+        ? wrapNameForNote(group.kitName)
+        : wrapLinkForNote(
+            `/kits/${group.kitId}`,
+            stripMarkdocDelimiters(group.kitName)
+          );
     // The two paths differ in what actually happened: on `kit-deleted` the
     // asset never left the kit — the kit stopped existing. Saying "removed X
     // from kit Y" there would describe a membership edit that never occurred.
     const cause =
       reason === "kit-deleted"
-        ? `${actorLink} deleted kit **${safeKitName}**, so ${subjects} ${verb} removed from this booking`
+        ? `${actorLink} deleted kit ${safeKitName}, so ${subjects} ${verb} removed from this booking`
         : reason === "units-not-returned"
-        ? `${actorLink} checked in another booking where the last units of ${subjects} in kit **${safeKitName}** were not returned, so ${pronoun} ${verb} removed from this booking`
-        : `${actorLink} removed ${subjects} from kit **${safeKitName}**, so ${pronoun} ${verb} also removed from this booking`;
+        ? `${actorLink} checked in another booking where the last units of ${subjects} in kit ${safeKitName} were not returned, so ${pronoun} ${verb} removed from this booking`
+        : `${actorLink} removed ${subjects} from kit ${safeKitName}, so ${pronoun} ${verb} also removed from this booking`;
     const content = `${cause}. Nothing has been checked out yet, so the booking follows the kit's contents.`;
     const bucket = notesByOrg.get(group.organizationId);
     if (bucket) {
@@ -1330,33 +1358,46 @@ export async function emitAssetKitDetachmentNotes({
   // booking so we don't spam the booking activity feed.
   type Group = {
     bookingId: string;
+    kitId: string;
     kitName: string;
-    assetTitles: string[];
+    assets: Array<{ id: string; title: string }>;
   };
   const groups = new Map<string, Group>();
   for (const row of impact) {
     const key = `${row.bookingId}::${row.kitId}`;
+    const asset = { id: row.assetId, title: row.assetTitle };
     const existing = groups.get(key);
     if (existing) {
-      existing.assetTitles.push(row.assetTitle);
+      existing.assets.push(asset);
     } else {
       groups.set(key, {
         bookingId: row.bookingId,
+        kitId: row.kitId,
         kitName: row.kitName,
-        assetTitles: [row.assetTitle],
+        assets: [asset],
       });
     }
   }
   for (const group of groups.values()) {
-    // Asset titles and the kit name are user-supplied and render as literal
-    // text in this Markdoc note.
-    const safeTitles = group.assetTitles.map(stripMarkdocDelimiters);
+    // Asset titles and the kit name are user-supplied, so each goes inside a
+    // tag: the assets and the kit (which keeps existing on a membership edit)
+    // link to their pages.
+    const assetLinks = group.assets.map((asset) =>
+      wrapLinkForNote(
+        `/assets/${asset.id}`,
+        stripMarkdocDelimiters(asset.title)
+      )
+    );
     const subjects =
-      safeTitles.length === 1
-        ? `**${safeTitles[0]}**`
-        : `**${safeTitles.length} assets** (${safeTitles
-            .map((t) => `*${t}*`)
-            .join(", ")})`;
+      assetLinks.length === 1
+        ? assetLinks[0]
+        : `**${assetLinks.length} assets** (${assetLinks.join(", ")})`;
+    const kitDisplay = group.kitId
+      ? wrapLinkForNote(
+          `/kits/${group.kitId}`,
+          stripMarkdocDelimiters(group.kitName)
+        )
+      : wrapNameForNote(group.kitName);
     // `createSystemBookingNote` doesn't accept a tx (matches the other
     // booking-note call sites). The note creates outside the kit-delete
     // tx; in the unlikely event the tx rolls back, the note is
@@ -1365,9 +1406,7 @@ export async function emitAssetKitDetachmentNotes({
     await createSystemBookingNote({
       bookingId: group.bookingId,
       organizationId,
-      content: `${actorLink} removed ${subjects} from kit **${stripMarkdocDelimiters(
-        group.kitName
-      )}**. The kit's booked slice has been converted to a standalone reservation in this booking.`,
+      content: `${actorLink} removed ${subjects} from kit ${kitDisplay}. The kit's booked slice has been converted to a standalone reservation in this booking.`,
     });
   }
 }
@@ -1468,20 +1507,27 @@ async function recordPlanningKitSliceCaps(
           const unitCount = (units: number) =>
             formatUnitCount(membership.asset, units) ?? String(units);
           return {
-            // Asset title and kit name are user-supplied literal text here.
-            title: stripMarkdocDelimiters(membership.asset.title),
-            kitName: stripMarkdocDelimiters(membership.kit.name),
+            // Asset title and kit name are user-supplied, so each goes inside
+            // a link tag to its page, never bare text.
+            title: wrapLinkForNote(
+              `/assets/${membership.assetId}`,
+              stripMarkdocDelimiters(membership.asset.title)
+            ),
+            kitName: wrapLinkForNote(
+              `/kits/${membership.kitId}`,
+              stripMarkdocDelimiters(membership.kit.name)
+            ),
             removed: unitCount(removed),
             remaining: unitCount(remaining),
           };
         });
         const cause =
           described.length === 1
-            ? `where **${described[0].removed}** of **${described[0].title}** in kit **${described[0].kitName}** were not returned, so this booking now holds **${described[0].remaining}** of it`
+            ? `where **${described[0].removed}** of ${described[0].title} in kit ${described[0].kitName} were not returned, so this booking now holds **${described[0].remaining}** of it`
             : `where kit units were not returned, so this booking now holds less of ${described
                 .map(
                   (item) =>
-                    `**${item.title}** in kit **${item.kitName}** (**${item.removed}** fewer, **${item.remaining}** left)`
+                    `${item.title} in kit ${item.kitName} (**${item.removed}** fewer, **${item.remaining}** left)`
                 )
                 .join(", ")}`;
         return {
@@ -2101,18 +2147,22 @@ export async function createKit({
       category: categoryId ? { connect: { id: categoryId } } : undefined,
     };
 
-    /** If barcodes are passed, create them */
-    if (barcodes && barcodes.length > 0) {
-      const barcodesToAdd = barcodes.filter(
-        (barcode) => !!barcode.value && !!barcode.type
-      );
+    /**
+     * Barcodes this create writes. Their values are freed from unattached rows
+     * inside the create transaction, so a value left behind by a deleted asset
+     * or kit can be used again.
+     */
+    const barcodesToAdd = (barcodes ?? []).filter(
+      (barcode) => !!barcode.value && !!barcode.type
+    );
 
+    if (barcodesToAdd.length > 0) {
       Object.assign(data, {
         barcodes: {
           create: barcodesToAdd.map(({ type, value }) => ({
             type,
             // Normalize per type (ExternalQR keeps its case, others uppercase)
-            // so stored kit barcodes match what filters/lookups expect — same
+            // so stored kit barcodes match what filters/lookups expect. Same
             // rule the asset create path uses via `normalizeBarcodeValue`.
             value: normalizeBarcodeValue(type, value),
             organizationId,
@@ -2130,6 +2180,13 @@ export async function createKit({
 
     // Use transaction to ensure kit creation and activity event are atomic
     const kit = await db.$transaction(async (tx) => {
+      if (barcodesToAdd.length > 0) {
+        await releaseUnattachedBarcodes(tx, {
+          barcodes: barcodesToAdd,
+          organizationId,
+        });
+      }
+
       const created = await tx.kit.create({ data });
 
       // Activity event must be inside transaction for atomicity
@@ -2721,7 +2778,9 @@ export async function getPaginatedAndFilterableKits<
         take,
         where,
         include,
-        orderBy: { createdAt: "desc" },
+        // `id` breaks ties between kits created in the same instant, so a
+        // page boundary never moves between requests.
+        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
       }),
       db.kit.count({ where }),
       // rows.
@@ -2878,7 +2937,14 @@ export async function getAssetsForKits({
 }) {
   const searchParams = getCurrentSearchParams(request);
   const paramsValues = getParamsValues(searchParams);
-  const { page, perPageParam, search, orderBy, orderDirection } = paramsValues;
+  const { page, perPageParam, search } = paramsValues;
+  // The sort column and direction come from the URL (see resolveListSort).
+  const { orderBy, orderDirection } = resolveListSort({
+    orderBy: paramsValues.orderBy,
+    orderDirection: paramsValues.orderDirection,
+    allowed: ASSET_SORTING_OPTIONS,
+    fallback: "createdAt",
+  });
 
   const cookie = await updateCookieWithPerPage(request, perPageParam);
   const { perPage } = cookie;
@@ -2921,11 +2987,8 @@ export async function getAssetsForKits({
         select: KIT_SELECT_FIELDS_FOR_LIST_ITEMS,
         // Stable `id` tiebreaker for deterministic skip/take paging when rows
         // tie on the sort key (see the matching comment in
-        // asset/service.server.ts). Skipped when already sorting by id.
-        orderBy: [
-          { [orderBy]: orderDirection },
-          ...(orderBy !== "id" ? [{ id: "asc" as const }] : []),
-        ],
+        // asset/service.server.ts).
+        orderBy: [{ [orderBy]: orderDirection }, { id: "asc" }],
       }),
       db.asset.count({ where: finalQuery }),
     ]);
@@ -2997,10 +3060,11 @@ type KitForDeletion = {
  *         Custody rows after the cascade drop to `AVAILABLE`. Assets
  *         with surviving operator custody (Phase 2 multi-custodian)
  *         keep `IN_CUSTODY` so we don't lie about state.
- *   3. Outside the tx (best-effort, audit-only):
- *      a. Write asset notes — one `createNotes` call per in-custody
- *        kit so each group gets its kit's correct custodian.
- *      b. Delete each kit's stored image (see `deleteKitImage`).
+ *      d. Write one history line per member: the custody release line for
+ *         a member whose custody the deletion released, otherwise a line
+ *         saying the deletion removed it from the kit.
+ *   3. Outside the tx (best-effort): delete each kit's stored image (see
+ *      `deleteKitImage`).
  *
  * @param args.kits - Pre-fetched kits with the shape above. Caller is
  *   responsible for org-scoping the read.
@@ -3022,10 +3086,10 @@ async function performKitDeletion({
   const inCustodyKits = kits.filter((k) => !!k.custody);
   const allAssetIds = kits.flatMap((k) => k.assets.map((a) => a.id));
 
-  // Resolve the actor once for note text — only needed when at least
-  // one kit was in custody (an AVAILABLE kit emits nothing).
+  // Resolve the actor once for the member notes, written for every deleted
+  // kit that held assets.
   let actorLink = "";
-  if (inCustodyKits.length > 0) {
+  if (allAssetIds.length > 0) {
     const actor = await getUserByID(userId, {
       select: {
         firstName: true,
@@ -3036,11 +3100,15 @@ async function performKitDeletion({
     actorLink = wrapUserLinkForNote({ ...actor, id: userId });
   }
 
-  // Per-asset units released by the kit-delete, sourced from the inherited
+  // Units released per kit custody and asset, sourced from the inherited
   // Custody rows read inside the tx. Populated below; consumed by the
   // release notes written after the tx (which only have `k.assets`, not the
-  // Custody rows, in scope). Empty for INDIVIDUAL-only deletes.
-  const releasedQtyByAssetId = new Map<string, number | null>();
+  // Custody rows, in scope). Keyed by kit custody too: a quantity-tracked
+  // asset in two deleted kits holds a different count in each. Empty for
+  // INDIVIDUAL-only deletes.
+  const releasedQty = new Map<string, number | null>();
+  const releasedQtyKey = (kitCustodyId: string, assetId: string) =>
+    `${kitCustodyId}:${assetId}`;
 
   await db.$transaction(async (tx) => {
     const kitCustodyIds = inCustodyKits
@@ -3077,7 +3145,10 @@ async function performKitDeletion({
         // Record the released quantity per asset so the post-tx note can
         // name "custody of 50 units" without re-reading the Custody rows.
         for (const row of inheritedCustodyRows) {
-          releasedQtyByAssetId.set(row.assetId, row.quantity);
+          releasedQty.set(
+            releasedQtyKey(row.kitCustodyId!, row.assetId),
+            row.quantity
+          );
         }
 
         await recordEvents(
@@ -3107,46 +3178,29 @@ async function performKitDeletion({
       }
     }
 
-    // Activity events — one ASSET_KIT_CHANGED per asset that loses its
-    // kit on cascade. Emitted before the deleteMany so the AssetKit
-    // pivot rows are still readable for context if a future report
-    // needs them. Folded in from main's PR #2535 which emitted these
-    // inline in both `deleteKit` and `bulkDeleteKits`; the shared
-    // helper deduplicates that.
-    const kitByAssetId = new Map<string, KitForDeletion>();
-    // Asset shape (type) + the per-row AssetKit.quantity this asset held in
-    // the kit being deleted — both keyed by id for the cascade event meta.
-    const assetForEventById = new Map<
-      string,
-      KitForDeletion["assets"][number]
-    >();
-    for (const k of kits) {
-      for (const a of k.assets) {
-        kitByAssetId.set(a.id, k);
-        assetForEventById.set(a.id, a);
-      }
-    }
+    // Activity events: one ASSET_KIT_CHANGED per kit membership the cascade
+    // removes. A quantity-tracked asset in two deleted kits gets one event
+    // per kit, each naming that kit and its slice. Emitted before the
+    // deleteMany so the AssetKit pivot rows are still readable for context.
     if (allAssetIds.length > 0) {
       await recordEvents(
-        allAssetIds.map((assetId) => {
-          const sourceKit = kitByAssetId.get(assetId);
-          const asset = assetForEventById.get(assetId);
-          return {
+        kits.flatMap((k) =>
+          k.assets.map((asset) => ({
             organizationId,
             actorUserId: userId,
             action: "ASSET_KIT_CHANGED" as const,
             entityType: "ASSET" as const,
-            entityId: assetId,
-            assetId,
-            kitId: sourceKit?.id,
+            entityId: asset.id,
+            assetId: asset.id,
+            kitId: k.id,
             field: "kitId",
-            fromValue: sourceKit?.id ?? null,
+            fromValue: k.id,
             toValue: null,
             // Qty-tracked: the per-row AssetKit.quantity held in the deleted
-            // kit (NOT Asset.quantity); {} for INDIVIDUAL / unknown asset.
-            meta: asset ? { ...assetQtyMeta(asset, asset.kitQuantity) } : {},
-          };
-        }),
+            // kit (NOT Asset.quantity); {} for INDIVIDUAL.
+            meta: { ...assetQtyMeta(asset, asset.kitQuantity) },
+          }))
+        ),
         tx
       );
     }
@@ -3197,40 +3251,53 @@ async function performKitDeletion({
         organizationId
       );
     }
-  });
 
-  if (inCustodyKits.length > 0) {
-    // One note per asset (not one shared string per kit): qty-tracked assets
-    // each name their own released unit count ("custody of 50 units"), so the
-    // content differs per row. INDIVIDUAL assets keep the exact prior wording.
-    // why: org-scoping is implicit — `inCustodyKits`/`k.assets` are derived
-    // from the org-scoped kit reads at the call sites, never request input.
-    const noteData = inCustodyKits
-      .filter((k) => k.assets.length > 0)
-      .flatMap((k) => {
-        const custodianDisplay = k.custody?.custodian
-          ? wrapCustodianForNote({ teamMember: k.custody.custodian })
-          : "**Unknown Custodian**";
-        return k.assets.map((asset) => {
-          const count = formatUnitCount(
-            asset,
-            releasedQtyByAssetId.get(asset.id)
-          );
+    // One history line per member, per deleted kit, written with the delete
+    // so the two commit or roll back together. A member whose custody this
+    // deletion released gets the release line, naming the kit and its own
+    // released unit count ("custody of 50 units"). Every other member gets a
+    // line saying the deletion removed it from the kit: members of a kit with
+    // no custody, and members of an in-custody kit that held no inherited
+    // custody row (archived members, a quantity-tracked slice with no units
+    // in custody).
+    // why: org-scoping is implicit: `kits`/`k.assets` are derived from the
+    // org-scoped kit reads at the call sites, never request input.
+    const noteData = kits.flatMap((k) => {
+      // The kit is deleted, so its name is a `name` tag, not a link.
+      const kitName = wrapNameForNote(k.name);
+      const kitCustody = k.custody;
+      const custodianDisplay = kitCustody?.custodian
+        ? wrapCustodianForNote({ teamMember: kitCustody.custodian })
+        : "**Unknown Custodian**";
+      return k.assets.map((asset) => {
+        const releaseKey = kitCustody
+          ? releasedQtyKey(kitCustody.id, asset.id)
+          : null;
+        if (releaseKey && releasedQty.has(releaseKey)) {
+          const count = formatUnitCount(asset, releasedQty.get(releaseKey));
           const custodyPhrase = count ? `custody of ${count}` : "custody";
           return {
-            content: `${actorLink} released ${custodianDisplay}'s ${custodyPhrase} when kit **${stripMarkdocDelimiters(
-              k.name
-            )}** was deleted.`,
+            content: `${actorLink} released ${custodianDisplay}'s ${custodyPhrase} when kit ${kitName} was deleted.`,
             type: "UPDATE" as const,
             userId,
             assetId: asset.id,
           };
-        });
+        }
+        const count = formatUnitCount(asset, asset.kitQuantity);
+        return {
+          content: `${actorLink} deleted kit ${kitName}, which removed ${
+            count ?? "this asset"
+          } from it.`,
+          type: "UPDATE" as const,
+          userId,
+          assetId: asset.id,
+        };
       });
+    });
     if (noteData.length > 0) {
-      await db.note.createMany({ data: noteData });
+      await tx.note.createMany({ data: noteData });
     }
-  }
+  });
 
   const kitWithImages = kits.filter((k) => !!k.image);
   await Promise.all(
@@ -4386,12 +4453,15 @@ export async function bulkAssignKitCustody({
       const actor = wrapUserLinkForNote({ ...user, id: userId });
       const custodianDisplay = custodianTeamMember
         ? wrapCustodianForNote({ teamMember: custodianTeamMember })
-        : // Free-form fallback name, rendered as literal bold text.
-          `**${stripMarkdocDelimiters(custodianName)}**`;
+        : // Free-form fallback name, inside a `name` tag like every typed value.
+          wrapNameForNote(custodianName);
       await tx.note.createMany({
         data: custodyMembers.map((asset) => {
           const kitLink = asset.kit
-            ? wrapLinkForNote(`/kits/${asset.kit.id}`, asset.kit.name.trim())
+            ? wrapLinkForNote(
+                `/kits/${asset.kit.id}`,
+                stripMarkdocDelimiters(asset.kit.name)
+              )
             : "**Unknown Kit**";
           // For qty-tracked assets, name the unit count actually moved into
           // custody ("custody of 50 units"); INDIVIDUAL phrasing is unchanged.
@@ -4716,8 +4786,7 @@ export async function bulkReleaseKitCustody({
       const assetsToFlipAvailable = allAssetIds.filter(
         (id) => !stillCustodiedIds.has(id)
       );
-      // The helper org-scopes the write itself, so the previous
-      // `require-org-scope-on-id-queries` suppression is no longer needed.
+      // The helper org-scopes the write itself.
       await releaseAssetsToAvailableUnlessCheckedOut(
         tx,
         assetsToFlipAvailable,
@@ -5092,6 +5161,27 @@ export async function getAvailableKitAssetForBooking(
 }
 
 /**
+ * The location a kit member's units leave when the kit moves, for the location
+ * activity log. An INDIVIDUAL member's one placement is replaced, so it leaves
+ * wherever it was. A QUANTITY_TRACKED member only moves the kit's slice, which
+ * sat at the kit's previous location; its own placements stay where they are.
+ *
+ * @param asset - The member, with its placements
+ * @param kitLocation - Where the kit was before the move, or `null`
+ */
+function kitMemberMoveOrigin<TLoc extends { id: string; name: string }>(
+  asset: {
+    type: AssetType;
+    assetLocations?: Array<{ location?: TLoc | null }>;
+  },
+  kitLocation: TLoc | null
+): TLoc | null {
+  return asset.type === AssetType.QUANTITY_TRACKED
+    ? kitLocation
+    : getPrimaryLocation(asset);
+}
+
+/**
  * Moves every member asset of the given kits to `newLocationId`, writing the
  * `AssetLocation` pivot rows that make the kit's placement visible on the
  * assets themselves.
@@ -5252,6 +5342,7 @@ export async function updateKitLocation({
       select: {
         id: true,
         name: true,
+        location: { select: { id: true, name: true } },
         assetKits: {
           select: {
             quantity: true,
@@ -5373,7 +5464,7 @@ export async function updateKitLocation({
       const cascadedAssetsForNotes = assetsWithLocationChange.filter((asset) =>
         cascadedAssetIds.has(asset.id)
       );
-      if (userId && cascadedAssetsForNotes.length > 0) {
+      if (userId && cascadedAssetIds.size > 0) {
         const user = await getUserByID(userId, {
           select: {
             id: true,
@@ -5414,8 +5505,22 @@ export async function updateKitLocation({
             })
           )
         );
+        // Every member the cascade re-placed, judged by its kit slice: a
+        // quantity-tracked slice moves even when the asset's own placement is
+        // already at the target.
+        await createAssetLocationMoveNotes({
+          moves: kit.assets
+            .filter((asset) => cascadedAssetIds.has(asset.id))
+            .map((asset) => ({
+              asset,
+              from: kitMemberMoveOrigin(asset, kit.location ?? null),
+              to: location,
+              quantity: asset.kitQuantity,
+            })),
+          actor: { ...user, id: userId },
+        });
       }
-    } else if (!newLocationId && currentLocationId) {
+    } else if (currentLocationId) {
       // Only emit events for assets that actually had this kit's location.
       const assetsWithLocationChange = kit.assets.filter(
         (asset) => getPrimaryLocation(asset)?.id === currentLocationId
@@ -5542,6 +5647,18 @@ export async function updateKitLocation({
             })
           )
         );
+        // The rows dropped above are this kit's slices, which sat at the
+        // kit's stored location (the caller's `currentLocationId` is form
+        // input and can be stale).
+        await createAssetLocationMoveNotes({
+          moves: unplacedAssetsForNotes.map((asset) => ({
+            asset,
+            from: kit.location ?? currentLocation,
+            to: null,
+            quantity: asset.kitQuantity,
+          })),
+          actor: { ...user, id: userId },
+        });
       }
     }
 
@@ -5720,7 +5837,7 @@ export async function bulkUpdateKitLocation({
       const cascadedAssetsForNotes = assetsWithLocationChange.filter((asset) =>
         cascadedAssetIds.has(asset.id)
       );
-      if (cascadedAssetsForNotes.length > 0) {
+      if (cascadedAssetIds.size > 0) {
         const user = await getUserByID(userId, {
           select: {
             id: true,
@@ -5760,6 +5877,21 @@ export async function bulkUpdateKitLocation({
             })
           )
         );
+        // One move per kit slice, read per kit: a quantity-tracked asset can
+        // sit in several of the selected kits, each at its own location.
+        await createAssetLocationMoveNotes({
+          moves: kitsWithAssets.flatMap((kit) =>
+            kit.assets
+              .filter((asset) => cascadedAssetIds.has(asset.id))
+              .map((asset) => ({
+                asset,
+                from: kitMemberMoveOrigin(asset, kit.location),
+                to: location,
+                quantity: asset.kitQuantity,
+              }))
+          ),
+          actor: { ...user, id: userId },
+        });
       }
     } else {
       // Only assets that currently have a location actually change.
@@ -5866,6 +5998,20 @@ export async function bulkUpdateKitLocation({
             })
           )
         );
+        // Each dropped row was a kit's slice at that kit's old location.
+        await createAssetLocationMoveNotes({
+          moves: kitsWithAssets.flatMap((kit) =>
+            kit.assets
+              .filter((asset) => unplacedAssetIds.has(asset.id))
+              .map((asset) => ({
+                asset,
+                from: kit.location,
+                to: null,
+                quantity: asset.kitQuantity,
+              }))
+          ),
+          actor: { ...user, id: userId },
+        });
       }
     }
 
@@ -6117,12 +6263,25 @@ export async function updateKitAssets({
     const hasSelectedAll = assetIds.includes(ALL_SELECTED_KEY);
     if (hasSelectedAll) {
       const searchParams = getCurrentSearchParams(request);
-      const assetsWhere = getAssetsWhereInput({
+      /**
+       * Re-runs the picker list's own query, with the options its loader
+       * (`kits.$kitId.assets.manage-assets.tsx`) passes to
+       * `getPaginatedAndFilterableAssets`, so select-all adds exactly the
+       * assets the picker showed. That list refuses every custodian filter
+       * (`canSeeAllCustody: false` with no user), hence `[]`; it is not
+       * scoped to a role and shows active assets, ignoring low stock.
+       */
+      const assetsWhere = await getAssetListWhereForSelectAll({
         organizationId,
         currentSearchParams: searchParams.toString(),
-        // Reached from `updateKitAssets`, gated on kit write permissions
-        // (ADMIN/OWNER only), so no restricted viewer can supply this filter.
-        allowedTeamMemberIds: "all",
+        allowedTeamMemberIds: [],
+        // Updating a kit's assets needs `kit: update`, which only roles
+        // that see all custody hold, so the search matches every custodian.
+        custodySearchScope: "all",
+        bookableScope: null,
+        locationIdsOverride: undefined,
+        honorArchivedView: false,
+        honorLowStockFilter: false,
       });
 
       const allAssets = await db.asset.findMany({
@@ -6161,12 +6320,19 @@ export async function updateKitAssets({
           // unitOfMeasure labels the qty-tracked unit count in the custody
           // grant/release notes ("custody of 50 boxes").
           unitOfMeasure: true,
-          // Pull all of the asset's AssetKit rows. Pre-polish there was at
-          // most one (the @@unique held); post-polish a QUANTITY_TRACKED
-          // asset can be in multiple kits. We need:
+          // All of the asset's AssetKit rows: an INDIVIDUAL asset has at
+          // most one, a QUANTITY_TRACKED asset can be in several kits. We need:
           //   - kitId (cross-kit detection)
           //   - quantity (this kit's slice for qty-change diff)
-          assetKits: { select: { kitId: true, quantity: true } },
+          //   - kit name (the kit an INDIVIDUAL asset leaves, named in its
+          //     activity note)
+          assetKits: {
+            select: {
+              kitId: true,
+              quantity: true,
+              kit: { select: { id: true, name: true } },
+            },
+          },
           custody: true,
           assetLocations: {
             select: { location: { select: { id: true, name: true } } },
@@ -6187,6 +6353,17 @@ export async function updateKitAssets({
     const newlyAddedAssets = allAssetsForKit.filter(
       (asset) =>
         !kit.assets.some((existingAsset) => existingAsset.id === asset.id)
+    );
+
+    /**
+     * The kit each newly-added asset leaves by joining this one, by asset id.
+     * Absent for a plain add. Named in the move note and the event `fromValue`.
+     */
+    const sourceKitByAssetId = new Map(
+      newlyAddedAssets.flatMap((asset) => {
+        const sourceKit = getKitAnAssetLeaves(asset, kit.id);
+        return sourceKit ? [[asset.id, sourceKit] as const] : [];
+      })
     );
 
     /**
@@ -6809,13 +6986,8 @@ export async function updateKitAssets({
       type: asset.type,
       unitOfMeasure: asset.unitOfMeasure,
       quantity: addedAssetKitQuantity(asset),
-      kit: asset.assetKits[0]?.kitId
-        ? // For freshly-attached assets we don't have the source kit's
-          // name in scope; the note helper's `currentKit` path only
-          // uses `id` + `name`, so fall back to "" for the latter — the
-          // helper still renders a sane link.
-          { id: asset.assetKits[0].kitId, name: "" }
-        : null,
+      // The kit it leaves, so a move reads "changed kit from A to B".
+      kit: sourceKitByAssetId.get(asset.id) ?? null,
     }));
     const removedAssetsForNotes = (addOnly ? [] : removedAssets).map(
       (asset) => ({
@@ -6849,7 +7021,7 @@ export async function updateKitAssets({
         locationCascadedAssetIds.has(asset.id) &&
         (getPrimaryLocation(asset)?.id ?? null) !== kit.locationId
     );
-    if (locationMovedAssets.length > 0 && kit.location) {
+    if (locationCascadedAssetIds.size > 0 && kit.location) {
       await Promise.all(
         locationMovedAssets.map((asset) =>
           createNote({
@@ -6874,6 +7046,18 @@ export async function updateKitAssets({
           })
         )
       );
+      await createAssetLocationMoveNotes({
+        // A joining member's kit slice is new, so it comes from nowhere.
+        moves: newlyAddedAssets
+          .filter((asset) => locationCascadedAssetIds.has(asset.id))
+          .map((asset) => ({
+            asset,
+            from: kitMemberMoveOrigin(asset, null),
+            to: kit.location,
+            quantity: addedAssetKitQuantity(asset),
+          })),
+        actor: { ...user, id: userId },
+      });
     }
 
     // Activity events — one ASSET_KIT_CHANGED per asset added or removed.
@@ -6887,9 +7071,8 @@ export async function updateKitAssets({
         assetId: asset.id,
         kitId: kit.id,
         field: "kitId",
-        // (the 1:1 FK). With the pivot, an asset already in another kit
-        // has its kit-id in `assetKits[0].kitId`.
-        fromValue: asset.assetKits[0]?.kitId ?? null,
+        // The kit an INDIVIDUAL asset leaves; null for a plain add.
+        fromValue: sourceKitByAssetId.get(asset.id)?.id ?? null,
         toValue: kit.id,
         // Qty-tracked: record the per-row AssetKit.quantity this asset now
         // holds in the kit (same value the pivot createMany wrote).
@@ -7713,18 +7896,46 @@ export async function updateKitAssets({
   }
 }
 
+/**
+ * Removes the selected assets from whatever kit holds them, releasing the
+ * custody each one inherited from its kit.
+ *
+ * @param args.assetIds - Asset ids, or `ALL_SELECTED_KEY` to act on every
+ *   asset the caller's list matches for `currentSearchParams`
+ * @param args.currentSearchParams - The asset list's query string, submitted
+ *   with the bulk action. The action posts to its own URL, so the request URL
+ *   does not carry the list's filters.
+ * @returns How many assets were detached from a kit
+ * @throws {ShelfError} When resolving the selection or the update fails
+ */
 export async function bulkRemoveAssetsFromKits({
   assetIds,
   organizationId,
   userId,
   request,
+  currentSearchParams,
   settings,
+  lastAuditDateAccess,
+  bookableScope,
 }: {
   assetIds: Asset["id"][];
   organizationId: Organization["id"];
   userId: User["id"];
   request: Request;
+  currentSearchParams: string | null | undefined;
   settings: AssetIndexSettings;
+  /**
+   * How the caller may use the last audit date, from `lastAuditDateAccessFor`.
+   * A select-all `lastAuditDate` filter without `available` access refuses the
+   * whole selection.
+   */
+  lastAuditDateAccess: LastAuditDateAccess;
+  /**
+   * The caller's asset list scope, from `resolveBookableListScope`. Select-all
+   * resolves to the assets the caller's list shows, so a bookable-only role
+   * never acts on assets outside it. `null` for a role that sees every asset.
+   */
+  bookableScope: BookableListScope | null;
 }) {
   try {
     const user = await getUserByID(userId, {
@@ -7741,7 +7952,6 @@ export async function bulkRemoveAssetsFromKits({
     // Acting user's timezone: when "select all" is active the affected set is
     // resolved from the current date filters, which must truncate the day in
     // the user's tz (avoids an off-by-one for non-UTC users).
-    const searchParams = getCurrentSearchParams(request);
     const { timeZone } = await resolveUserFormatPrefsById(
       userId,
       getClientHint(request)
@@ -7749,17 +7959,20 @@ export async function bulkRemoveAssetsFromKits({
     const resolvedIds = await resolveAssetIdsForBulkOperation({
       assetIds,
       organizationId,
-      currentSearchParams: searchParams.toString(),
+      currentSearchParams,
       settings,
       timeZone,
       // Kit write permissions are ADMIN/OWNER-only, so the custodian filter
       // here can never come from a restricted viewer.
       allowedTeamMemberIds: "all",
+      custodySearchScope: "all",
+      lastAuditDateAccess,
+      bookableScope,
     });
 
-    // We pull the parent kit (today: ≤1 pivot row per asset) through
-    // `assetKits.kit`, then flatten back into a synthetic `asset.kit`
-    // shape so the rest of this function reads as it did pre-pivot.
+    // Every kit the asset sits in comes back through the `assetKits` pivot:
+    // one row for an INDIVIDUAL asset, possibly several for a quantity-tracked
+    // one.
     const assetRows = await db.asset.findMany({
       // eslint-disable-next-line local-rules/require-archived-at-check-on-asset-queries -- why: removing assets from kits is allowed for archived assets
       where: { id: { in: resolvedIds }, organizationId },
@@ -7812,17 +8025,22 @@ export async function bulkRemoveAssetsFromKits({
       },
     });
 
-    const assets = assetRows.map((asset) => ({
-      ...asset,
-      // Defensive `?.` — test fixtures from main's PR #2535 mock the legacy
-      // `kit` directly and omit the `assetKits` array entirely; this avoids a
-      // TypeError reading [0] of undefined for those rows.
-      kit: asset.assetKits?.[0]?.kit ?? null,
-      // Per-row AssetKit.quantity this asset held in the kit being detached
-      // (NOT Asset.quantity) — drives the qty-tracked count in the cascade
-      // ASSET_KIT_CHANGED event meta. `null` for the legacy-mock rows above.
-      kitQuantity: asset.assetKits?.[0]?.quantity ?? null,
-    }));
+    /**
+     * One entry per (asset, kit) membership being removed. A quantity-tracked
+     * asset can sit in several kits at once, and every kit it leaves gets its
+     * own custody release, note and event, exactly as a single-kit removal
+     * does. `kitQuantity` is AssetKit.quantity (the units held in that kit),
+     * NOT Asset.quantity.
+     */
+    const memberships = assetRows.flatMap((asset) =>
+      // `?? []`: an asset with no pivot rows is in no kit and contributes
+      // nothing.
+      (asset.assetKits ?? []).map((assetKit) => ({
+        asset,
+        kit: assetKit.kit,
+        kitQuantity: assetKit.quantity ?? null,
+      }))
+    );
 
     // Collect AssetKit ids being deleted across the bulk removal
     // branches so the post-tx emitter can write per-booking notes for
@@ -7839,63 +8057,53 @@ export async function bulkRemoveAssetsFromKits({
        * to AVAILABLE.
        *
        * Important: only the Custody rows whose `kitCustodyId` matches the
-       * asset's kit's KitCustody.id are kit-allocated. Operator-assigned
-       * per-unit custody (`kitCustodyId IS NULL`, or pointing to a different
-       * kit) must be left alone — that's separate ownership and not part of
-       * this kit-removal.
+       * KitCustody.id of a kit the asset is leaving are kit-allocated.
+       * Operator-assigned per-unit custody (`kitCustodyId IS NULL`) must be
+       * left alone: that is separate ownership and not part of this removal.
+       *
+       * One entry per (membership, kit-allocated custody row), so an asset
+       * leaving several kits in custody releases the custody of each.
        */
-      const assetsWhoseKitsInCustody = assets.filter(
-        (asset) => !!asset.kit?.custody && hasCustody(asset.custody)
-      );
-
-      /** Pairs of (asset, kit-allocated custody row) to delete */
-      const kitAllocatedCustodyToDelete = assetsWhoseKitsInCustody.flatMap(
-        (asset) => {
-          const kitCustodyId = asset.kit?.custody?.id;
+      const kitAllocatedCustodyToDelete = memberships.flatMap(
+        ({ asset, kit }) => {
+          const kitCustodyId = kit.custody?.id;
           if (!kitCustodyId) return [];
           return (asset.custody ?? [])
             .filter((c) => c.kitCustodyId === kitCustodyId)
             .map((c) => ({
               custodyId: c.id,
-              assetId: asset.id,
-              kitId: asset.kit?.id,
+              asset,
+              kitId: kit.id,
               teamMemberId: c.teamMemberId,
-              targetUserId: c.custodian?.user?.id,
-              // Units this row releases — drives the qty-tracked count.
+              custodian: c.custodian,
+              // Custody.quantity: the units this row releases. Drives the
+              // qty-tracked count in the event meta and the note.
               quantity: c.quantity,
             }));
         }
       );
 
-      // Asset shape (type / unitOfMeasure) and released-quantity per asset,
-      // keyed by id, for the qty-tracked unit count in the event + note.
-      const assetById = new Map(assets.map((a) => [a.id, a]));
-      const releasedQtyByAssetId = new Map(
-        kitAllocatedCustodyToDelete.map((row) => [row.assetId, row.quantity])
-      );
-
       if (kitAllocatedCustodyToDelete.length > 0) {
-        // Emit CUSTODY_RELEASED events BEFORE deletion so they roll back
-        // atomically with the mutation if anything fails.
+        // One CUSTODY_RELEASED per released row, emitted BEFORE deletion so
+        // it rolls back atomically with the mutation if anything fails.
+        // `meta.viaKit` mirrors the kit-custody flows in `releaseCustody` /
+        // `bulkReleaseKitCustody`.
         await recordEvents(
-          kitAllocatedCustodyToDelete.map((row) => {
-            const asset = assetById.get(row.assetId);
-            return {
-              organizationId,
-              actorUserId: userId,
-              action: "CUSTODY_RELEASED" as const,
-              entityType: "ASSET" as const,
-              entityId: row.assetId,
-              assetId: row.assetId,
-              kitId: row.kitId ?? undefined,
-              teamMemberId: row.teamMemberId,
-              targetUserId: row.targetUserId ?? undefined,
-              meta: {
-                viaKit: true,
-                ...(asset ? assetQtyMeta(asset, row.quantity) : {}),
-              },
-            };
-          }),
+          kitAllocatedCustodyToDelete.map((row) => ({
+            organizationId,
+            actorUserId: userId,
+            action: "CUSTODY_RELEASED" as const,
+            entityType: "ASSET" as const,
+            entityId: row.asset.id,
+            assetId: row.asset.id,
+            kitId: row.kitId,
+            teamMemberId: row.teamMemberId,
+            targetUserId: row.custodian?.user?.id ?? undefined,
+            meta: {
+              viaKit: true,
+              ...assetQtyMeta(row.asset, row.quantity),
+            },
+          })),
           tx
         );
 
@@ -7911,7 +8119,7 @@ export async function bulkRemoveAssetsFromKits({
        * status to AVAILABLE when no remaining custody exists for the asset
        * (operator-assigned per-unit custody keeps it IN_CUSTODY).
        */
-      const allRemovedAssetIds = assets.map((a) => a.id);
+      const allRemovedAssetIds = assetRows.map((a) => a.id);
       const stillCustodied = await tx.custody.findMany({
         where: { assetId: { in: allRemovedAssetIds } },
         select: { assetId: true },
@@ -7950,10 +8158,10 @@ export async function bulkRemoveAssetsFromKits({
       // "detach from kit" means deleting the pivot rows for these
       // assets within this organization.
       //
-      // The merge was missing here: an asset held BOTH standalone and via the
-      // kit on the same booking made the `SET NULL` cascade trip
-      // `BookingAsset_manual_unique`, rolling back the whole bulk op with a
-      // P2002. Same guard the singular paths already run.
+      // The merge runs first: an asset held BOTH standalone and via the kit
+      // on the same booking would otherwise make the `SET NULL` cascade trip
+      // `BookingAsset_manual_unique` and roll back the whole bulk op with a
+      // P2002. Same guard the singular paths run.
       await mergeStandaloneCollisionsForKitDetachment(tx, aksToDeleteIds);
       await preserveKitDrivenPlacements(tx, aksToDeleteIds);
       await tx.assetKit.deleteMany({
@@ -7962,57 +8170,47 @@ export async function bulkRemoveAssetsFromKits({
           organizationId,
         },
       });
-      // The helper org-scopes the write itself, so the previous
-      // `require-org-scope-on-id-queries` suppression is no longer needed.
+      // The helper org-scopes the write itself.
       await releaseAssetsToAvailableUnlessCheckedOut(
         tx,
         assetsToFlipAvailable,
         organizationId
       );
 
-      /** Create notes for assets released from custody */
-      if (assetsWhoseKitsInCustody.length > 0) {
+      /**
+       * One note per released custody row, naming the custodian whose
+       * kit-allocated custody ended.
+       */
+      if (kitAllocatedCustodyToDelete.length > 0) {
         await tx.note.createMany({
-          data: assetsWhoseKitsInCustody.map((asset) => {
-            const primaryCustody = getPrimaryCustody(asset.custody);
-            const custodianDisplay = primaryCustody?.custodian
-              ? wrapCustodianForNote({
-                  teamMember: primaryCustody.custodian,
-                })
+          data: kitAllocatedCustodyToDelete.map((row) => {
+            const custodianDisplay = row.custodian
+              ? wrapCustodianForNote({ teamMember: row.custodian })
               : "**Unknown Custodian**";
             // qty-tracked assets name the units released ("custody of 50
-            // units"); INDIVIDUAL phrasing is unchanged.
-            const count = formatUnitCount(
-              asset,
-              releasedQtyByAssetId.get(asset.id)
-            );
+            // units"); INDIVIDUAL assets get the countless wording.
+            const count = formatUnitCount(row.asset, row.quantity);
             const custodyPhrase = count ? `custody of ${count}` : "custody";
             return {
               content: `${actor} released ${custodianDisplay}'s ${custodyPhrase}.`,
               type: "UPDATE",
               userId,
-              assetId: asset.id,
+              assetId: row.asset.id,
             };
           }),
         });
       }
 
-      /** Create notes for assets removed from kit */
-      const assetsRemovedFromKit = assets.filter((asset) => asset.kit);
-      if (assetsRemovedFromKit.length > 0) {
+      if (memberships.length > 0) {
+        /** One note per kit the asset left. */
         await tx.note.createMany({
-          data: assetsRemovedFromKit.map((asset) => {
-            const kitLink = wrapLinkForNote(
-              `/kits/${asset.kit!.id}`,
-              asset.kit!.name.trim()
-            );
-            // Qty-tracked: name the unit count being removed from this
-            // kit ("removed 50 units from Camera Kit") using the per-row
-            // AssetKit.quantity threaded as `kitQuantity` on the asset
-            // shape above. INDIVIDUAL preserves the original countless
-            // wording. Mirrors the singular path in
+          data: memberships.map(({ asset, kit, kitQuantity }) => {
+            const kitLink = wrapLinkForNote(`/kits/${kit.id}`, kit.name.trim());
+            // Qty-tracked: name the units removed from this kit ("removed 50
+            // units from Camera Kit"), from AssetKit.quantity. INDIVIDUAL
+            // assets get the countless wording. Mirrors the singular path in
             // `createKitChangeNote` (note/service.server.ts).
-            const count = formatUnitCount(asset, asset.kitQuantity);
+            const count = formatUnitCount(asset, kitQuantity);
             const content = count
               ? `${actor} removed ${count} from ${kitLink}.`
               : `${actor} removed asset from ${kitLink}.`;
@@ -8024,60 +8222,33 @@ export async function bulkRemoveAssetsFromKits({
             };
           }),
         });
-      }
 
-      // Activity events — one ASSET_KIT_CHANGED per asset that left a kit.
-      if (assetsRemovedFromKit.length > 0) {
+        // Activity events: one ASSET_KIT_CHANGED per kit the asset left.
         await recordEvents(
-          assetsRemovedFromKit.map((asset) => ({
+          memberships.map(({ asset, kit, kitQuantity }) => ({
             organizationId,
             actorUserId: userId,
             action: "ASSET_KIT_CHANGED" as const,
             entityType: "ASSET" as const,
             entityId: asset.id,
             assetId: asset.id,
-            kitId: asset.kit!.id,
+            kitId: kit.id,
             field: "kitId",
-            fromValue: asset.kit!.id,
+            fromValue: kit.id,
             toValue: null,
-            // Qty-tracked: the per-row AssetKit.quantity this asset held in
+            // Qty-tracked: AssetKit.quantity, the units this asset held in
             // the detached kit (NOT Asset.quantity); {} for INDIVIDUAL.
-            meta: { ...assetQtyMeta(asset, asset.kitQuantity) },
+            meta: { ...assetQtyMeta(asset, kitQuantity) },
           })),
           tx
         );
       }
 
-      // Activity events — one CUSTODY_RELEASED per asset whose kit-inherited
-      // custody was cleaned up. `meta.viaKit` mirrors the kit-custody flows
-      // in `releaseCustody` / `bulkReleaseKitCustody`. Phase 2 turned Custody
-      // from 1:1 into 1:N so `asset.custody` is an array now — read the
-      // primary row via the helper.
-      if (assetsWhoseKitsInCustody.length > 0) {
-        await recordEvents(
-          assetsWhoseKitsInCustody.map((asset) => {
-            const primaryCustody = getPrimaryCustody(asset.custody);
-            return {
-              organizationId,
-              actorUserId: userId,
-              action: "CUSTODY_RELEASED" as const,
-              entityType: "ASSET" as const,
-              entityId: asset.id,
-              assetId: asset.id,
-              kitId: asset.kit?.id,
-              teamMemberId: primaryCustody?.custodian?.id,
-              targetUserId: primaryCustody?.custodian?.user?.id ?? undefined,
-              meta: { viaKit: true },
-            };
-          }),
-          tx
-        );
-      }
-
       // What the caller can honestly report: assets that were actually IN
-      // a kit, which is neither the number selected nor — under select-all —
-      // the number of ids it was given.
-      return assetsRemovedFromKit.length;
+      // a kit, which is neither the number selected nor, under select-all,
+      // the number of ids it was given. An asset leaving several kits
+      // counts once.
+      return new Set(memberships.map(({ asset }) => asset.id)).size;
     });
 
     // Notify each affected booking that its kit-driven BookingAsset
@@ -8090,6 +8261,7 @@ export async function bulkRemoveAssetsFromKits({
 
     return { removedFromKitCount };
   } catch (cause) {
+    rethrowIfClientError(cause);
     throw new ShelfError({
       cause,
       message: "Failed to bulk remove assets from kits",

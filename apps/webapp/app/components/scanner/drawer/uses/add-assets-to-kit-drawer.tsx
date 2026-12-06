@@ -21,6 +21,7 @@ import type {
   KitFromQr,
 } from "~/routes/api+/get-scanned-item.$qrId";
 import { tw } from "~/utils/tw";
+import { MAX_LIST_ITEMS } from "~/utils/zod";
 import {
   assetLabelPresets,
   createAvailabilityLabels,
@@ -34,7 +35,7 @@ import { buildAddToKitBlockers } from "./kit-scan-blockers";
 
 // Export the schema so it can be reused
 export const addScannedAssetsToKitSchema = z.object({
-  assetIds: z.array(z.string()).min(1),
+  assetIds: z.array(z.string()).max(MAX_LIST_ITEMS).min(1),
   /**
    * JSON-encoded `Record<assetId, quantity>` mirroring the kit
    * picker's wire format. Missing entries fall back to "full pool"
@@ -45,7 +46,10 @@ export const addScannedAssetsToKitSchema = z.object({
   assetQuantities: z.string().optional().default("{}"),
 });
 
-/** Extend the type so we can use it. This is based on the extra asset includes passed to the row */
+/**
+ * A scanned asset with its kit membership, from the `AssetKit` pivot that
+ * `ASSET_INCLUDE` always selects (`kitId`, kit `id` and `name`).
+ */
 type AssetFromQrWithKit = AssetFromQr & {
   assetKits: Array<{
     kitId: string;
@@ -131,19 +135,6 @@ export default function AddAssetsToKitDrawer({
         }
         return null;
       }}
-      assetExtraInclude={{
-        assetKits: {
-          select: {
-            kitId: true,
-            kit: {
-              select: {
-                id: true,
-                name: true,
-              },
-            },
-          },
-        },
-      }}
       // Kit context so the API attaches `pickerMeta` with the
       // strict-available pool (matches the kit manage-assets picker's
       // MAX formula).
@@ -155,6 +146,7 @@ export default function AddAssetsToKitDrawer({
 
   return (
     <ConfigurableDrawer
+      savedCheck={{ to: `/kits/${kit.id}`, label: "Open the kit" }}
       schema={addScannedAssetsToKitSchema}
       /**
        * Only the scanned assets. The route adds them to whatever the kit holds

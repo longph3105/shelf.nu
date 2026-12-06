@@ -12,12 +12,16 @@
  *
  * @see {@link file://./org-validation.server.ts}
  */
+import { db } from "~/database/db.server";
 import { ShelfError } from "./error";
 import {
   assertAssetsAreNotArchived,
   assertAssetsBelongToOrg,
   assertAssetKitsBelongToOrg,
   assertAssetModelBelongsToOrg,
+  assertAuditAssetBelongsToAudit,
+  assertAuditSessionBelongsToOrg,
+  assertCategoriesBelongToOrg,
   assertCategoryBelongsToOrg,
   assertCustomFieldsBelongToOrg,
   assertKitsBelongToOrg,
@@ -26,14 +30,19 @@ import {
   assertTagsBelongToOrg,
   assertTagsAssignableToAssets,
   assertTeamMemberBelongsToOrg,
+  assertTeamMembersBelongToOrg,
   assertUserBelongsToOrg,
+  assertUsersBelongToOrg,
+  filterUsersInOrg,
 } from "./org-validation.server";
 import { hasPermission } from "./permissions/permission.validator.server";
 
 // why: importing the module pulls in ~/database/db.server (Prisma client
-// init). The guards never touch it here because every call passes an explicit
-// tx, so a hollow mock is enough and keeps the suite DB-free.
-vitest.mock("~/database/db.server", () => ({ db: {} }));
+// init). Every call passes an explicit tx, so the global client must stay
+// untouched: its one spy exists so a test can assert exactly that.
+vitest.mock("~/database/db.server", () => ({
+  db: { userOrganization: { findMany: vitest.fn() } },
+}));
 
 // why: the archived refusal looks up whether the actor may reinstate, only to
 // word the message; the permission matrix has its own suite.
@@ -58,6 +67,9 @@ function txWith(overrides: Record<string, any>) {
     userOrganization: { findFirst: vitest.fn().mockResolvedValue(null) },
     assetKit: { findMany: vitest.fn().mockResolvedValue([]) },
     assetModel: { findFirst: vitest.fn().mockResolvedValue(null) },
+    auditAsset: { findFirst: vitest.fn().mockResolvedValue(null) },
+    auditSession: { findFirst: vitest.fn().mockResolvedValue(null) },
+    $queryRaw: vitest.fn().mockResolvedValue([]),
     ...overrides,
   } as any;
 }
@@ -352,6 +364,103 @@ describe("assertLocationsBelongToOrg", () => {
   });
 });
 
+describe("assertCategoriesBelongToOrg", () => {
+  it("is a no-op for an empty list (no query issued)", async () => {
+    const tx = txWith({
+      category: { findMany: vitest.fn().mockResolvedValue([]) },
+    });
+    await expect(
+      assertCategoriesBelongToOrg({ categoryIds: [], organizationId: ORG }, tx)
+    ).resolves.toBeUndefined();
+    expect(tx.category.findMany).not.toHaveBeenCalled();
+  });
+
+  it("resolves when every id belongs to the org, deduping and scoping by organizationId", async () => {
+    const tx = txWith({
+      category: {
+        findMany: vitest.fn().mockResolvedValue([{ id: "c1" }, { id: "c2" }]),
+      },
+    });
+
+    await expect(
+      assertCategoriesBelongToOrg(
+        { categoryIds: ["c1", "c2", "c1"], organizationId: ORG },
+        tx
+      )
+    ).resolves.toBeUndefined();
+
+    expect(tx.category.findMany).toHaveBeenCalledWith({
+      where: { id: { in: ["c1", "c2"] }, organizationId: ORG },
+      select: { id: true },
+    });
+  });
+
+  it("rejects with a 400 ShelfError when any ID is foreign/missing", async () => {
+    const tx = txWith({
+      category: { findMany: vitest.fn().mockResolvedValue([{ id: "c1" }]) },
+    });
+
+    const err = await assertCategoriesBelongToOrg(
+      { categoryIds: ["c1", "c9"], organizationId: ORG },
+      tx
+    ).catch((e) => e);
+
+    expect(err).toBeInstanceOf(ShelfError);
+    expect(err.status).toBe(400);
+    expect(err.title).toBe("Invalid categories");
+  });
+});
+
+describe("assertTeamMembersBelongToOrg", () => {
+  it("is a no-op for an empty list (no query issued)", async () => {
+    const tx = txWith({
+      teamMember: { findMany: vitest.fn().mockResolvedValue([]) },
+    });
+    await expect(
+      assertTeamMembersBelongToOrg(
+        { teamMemberIds: [], organizationId: ORG },
+        tx
+      )
+    ).resolves.toBeUndefined();
+    expect(tx.teamMember.findMany).not.toHaveBeenCalled();
+  });
+
+  it("resolves when every id belongs to the org, deduping, scoping by organizationId and skipping soft-deleted members", async () => {
+    const tx = txWith({
+      teamMember: {
+        findMany: vitest.fn().mockResolvedValue([{ id: "t1" }, { id: "t2" }]),
+      },
+    });
+
+    await expect(
+      assertTeamMembersBelongToOrg(
+        { teamMemberIds: ["t1", "t2", "t1"], organizationId: ORG },
+        tx
+      )
+    ).resolves.toBeUndefined();
+
+    expect(tx.teamMember.findMany).toHaveBeenCalledWith({
+      where: { id: { in: ["t1", "t2"] }, organizationId: ORG, deletedAt: null },
+      select: { id: true },
+    });
+  });
+
+  it("rejects with a 400 ShelfError when any ID is foreign/missing", async () => {
+    const tx = txWith({
+      teamMember: { findMany: vitest.fn().mockResolvedValue([{ id: "t1" }]) },
+    });
+
+    const err = await assertTeamMembersBelongToOrg(
+      { teamMemberIds: ["t1", "t9"], organizationId: ORG },
+      tx
+    ).catch((e) => e);
+
+    expect(err).toBeInstanceOf(ShelfError);
+    expect(err.status).toBe(400);
+    expect(err.title).toBe("Invalid custodians");
+  });
+});
+
 describe("assertTagsBelongToOrg", () => {
   it("is a no-op for an empty list", async () => {
     const tx = txWith({});
@@ -521,20 +630,24 @@ describe("single-entity guards reject foreign/missing with 400", () => {
     expect(err.status).toBe(400);
     expect(tx.teamMember.findFirst).toHaveBeenCalledWith({
       where: { id: "tm-foreign", organizationId: ORG },
-      select: { id: true },
+      select: { id: true, userId: true },
     });
   });
 
-  it("assertTeamMemberBelongsToOrg resolves when the member is in the org", async () => {
+  it("assertTeamMemberBelongsToOrg returns the member with its linked user id", async () => {
     const tx = txWith({
-      teamMember: { findFirst: vitest.fn().mockResolvedValue({ id: "tm-1" }) },
+      teamMember: {
+        findFirst: vitest
+          .fn()
+          .mockResolvedValue({ id: "tm-1", userId: "user-1" }),
+      },
     });
     await expect(
       assertTeamMemberBelongsToOrg(
         { teamMemberId: "tm-1", organizationId: ORG },
         tx
       )
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ id: "tm-1", userId: "user-1" });
   });
 
   it("assertCategoryBelongsToOrg throws 400 when foreign/missing", async () => {
@@ -639,6 +752,139 @@ describe("assertUserBelongsToOrg", () => {
   });
 });
 
+describe("assertUsersBelongToOrg", () => {
+  /** A tx whose membership table answers with `memberIds`. */
+  function membersTx(memberIds: string[]) {
+    return txWith({
+      // The locking statement is the read inside a transaction.
+      $queryRaw: vitest
+        .fn()
+        .mockResolvedValue(memberIds.map((userId) => ({ userId }))),
+    });
+  }
+
+  it("passes an empty list without a query", async () => {
+    const tx = membersTx([]);
+
+    await expect(
+      assertUsersBelongToOrg({ userIds: [], organizationId: ORG }, tx)
+    ).resolves.toBeUndefined();
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it("queries duplicate ids once, scoped to the org, and passes", async () => {
+    const tx = membersTx(["u-1", "u-2"]);
+
+    await expect(
+      assertUsersBelongToOrg(
+        { userIds: ["u-1", "u-2", "u-1"], organizationId: ORG },
+        tx
+      )
+    ).resolves.toBeUndefined();
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+    const [, organizationId, ids] = tx.$queryRaw.mock.calls[0];
+    expect(organizationId).toBe(ORG);
+    expect(ids.values).toEqual(["u-1", "u-2"]);
+  });
+
+  it("throws 400 naming the unknown ids when only some are members", async () => {
+    const tx = membersTx(["u-1"]);
+
+    const err = await assertUsersBelongToOrg(
+      { userIds: ["u-1", "u-foreign", "u-gone"], organizationId: ORG },
+      tx
+    ).catch((e) => e);
+
+    expect(err).toBeInstanceOf(ShelfError);
+    expect(err.status).toBe(400);
+    expect(err.additionalData).toEqual({
+      organizationId: ORG,
+      unknownUserIds: ["u-foreign", "u-gone"],
+    });
+  });
+
+  it("reads through the passed tx client, never the global db", async () => {
+    const tx = membersTx(["u-1"]);
+
+    await assertUsersBelongToOrg({ userIds: ["u-1"], organizationId: ORG }, tx);
+
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(db.userOrganization.findMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("filterUsersInOrg", () => {
+  /** A tx whose membership table answers with `memberIds`. */
+  function membersTx(memberIds: string[]) {
+    return txWith({
+      // The locking statement is the read inside a transaction.
+      $queryRaw: vitest
+        .fn()
+        .mockResolvedValue(memberIds.map((userId) => ({ userId }))),
+    });
+  }
+
+  it("returns [] for an empty list without a query", async () => {
+    const tx = membersTx([]);
+
+    await expect(
+      filterUsersInOrg({ userIds: [], organizationId: ORG }, tx)
+    ).resolves.toEqual([]);
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it("reads the members from the share-locking statement itself", async () => {
+    const tx = membersTx(["u-1", "u-2"]);
+
+    await filterUsersInOrg(
+      { userIds: ["u-2", "u-1"], organizationId: ORG },
+      tx
+    );
+
+    // A removal locks the same row FOR UPDATE, so the two queue: an
+    // assignment either waits for the removal and reads the member as gone,
+    // or commits first and its rows are seen by the removal's cleanup.
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+    const [strings, ...values] = tx.$queryRaw.mock.calls[0];
+    const sql = strings.join("?");
+    expect(sql).toContain('SELECT "userId" FROM "UserOrganization"');
+    expect(sql).toContain('"organizationId" = ?');
+    expect(sql).toContain('"userId" IN (?)');
+    expect(sql).toContain("FOR SHARE");
+    expect(values[0]).toBe(ORG);
+    expect(values[1].values).toEqual(["u-1", "u-2"]);
+    // No second read: another statement would take a new snapshot and could
+    // see a membership these locks do not hold.
+    expect(db.userOrganization.findMany).not.toHaveBeenCalled();
+  });
+
+  it("takes no lock outside a transaction", async () => {
+    vitest
+      .mocked(db.userOrganization.findMany)
+      .mockResolvedValueOnce([{ userId: "u-1" }] as never);
+
+    await expect(
+      filterUsersInOrg({ userIds: ["u-1"], organizationId: ORG })
+    ).resolves.toEqual(["u-1"]);
+  });
+
+  it("keeps the members in input order, once each, and drops the rest", async () => {
+    const tx = membersTx(["u-3", "u-1"]);
+
+    await expect(
+      filterUsersInOrg(
+        { userIds: ["u-1", "u-gone", "u-3", "u-1"], organizationId: ORG },
+        tx
+      )
+    ).resolves.toEqual(["u-1", "u-3"]);
+    expect(tx.$queryRaw.mock.calls[0][2].values).toEqual([
+      "u-1",
+      "u-3",
+      "u-gone",
+    ]);
+  });
+});
+
 describe("assertAssetsAreNotArchived", () => {
   /** A tx whose asset table holds `archived` (id, title) rows. */
   function archivedTx(archived: { id: string; title: string }[]) {
@@ -731,5 +977,74 @@ describe("assertAssetsAreNotArchived", () => {
     expect(err.message).toBe(
       '"Camera" is archived. Remove it from the booking or ask an admin to reinstate it.'
     );
+  });
+});
+
+describe("assertAuditAssetBelongsToAudit", () => {
+  const args = {
+    auditAssetId: "aa-1",
+    auditSessionId: "audit-1",
+    organizationId: ORG,
+  };
+
+  it("resolves when the audit asset is in this audit, in this workspace", async () => {
+    const tx = txWith({
+      auditAsset: { findFirst: vitest.fn().mockResolvedValue({ id: "aa-1" }) },
+    });
+
+    await expect(
+      assertAuditAssetBelongsToAudit(args, tx)
+    ).resolves.toBeUndefined();
+
+    // Both the audit and the workspace are in the query: an AuditAsset id
+    // from another audit, or from another workspace's audit, must not match.
+    expect(tx.auditAsset.findFirst).toHaveBeenCalledWith({
+      where: {
+        id: "aa-1",
+        auditSessionId: "audit-1",
+        auditSession: { organizationId: ORG },
+      },
+      select: { id: true },
+    });
+  });
+
+  it("throws an uncaptured 400 for an audit asset in another audit or workspace", async () => {
+    const tx = txWith({});
+
+    const err = await assertAuditAssetBelongsToAudit(args, tx).catch(
+      (e: unknown) => e
+    );
+
+    expect(err).toBeInstanceOf(ShelfError);
+    expect(err).toMatchObject({ status: 400, shouldBeCaptured: false });
+  });
+});
+
+describe("assertAuditSessionBelongsToOrg", () => {
+  const args = { auditSessionId: "audit-1", organizationId: ORG };
+
+  it("resolves when the audit is in the caller's workspace", async () => {
+    const tx = txWith({
+      auditSession: {
+        findFirst: vitest.fn().mockResolvedValue({ id: "audit-1" }),
+      },
+    });
+
+    await expect(
+      assertAuditSessionBelongsToOrg(args, tx)
+    ).resolves.toBeUndefined();
+    expect(tx.auditSession.findFirst).toHaveBeenCalledWith({
+      where: { id: "audit-1", organizationId: ORG },
+      select: { id: true },
+    });
+  });
+
+  it("throws an uncaptured 400 for an audit in another workspace", async () => {
+    const err = await assertAuditSessionBelongsToOrg(args, txWith({})).catch(
+      (e: unknown) => e
+    );
+
+    expect(err).toBeInstanceOf(ShelfError);
+    expect(err).toMatchObject({ status: 400, shouldBeCaptured: false });
   });
 });

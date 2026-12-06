@@ -31,7 +31,7 @@ import {
   findUserByEmail,
   findUserById,
 } from "./service.server";
-import { defaultFields } from "../asset-index-settings/helpers";
+import { defaultColumnsForWorkspace } from "../asset-index-settings/helpers";
 import { ensureAssetIndexModeForRole } from "../asset-index-settings/service.server";
 
 // @vitest-environment node
@@ -289,7 +289,10 @@ describe(createUserAccountForTesting.name, () => {
               assetIndexSettings: {
                 create: {
                   mode: AssetIndexMode.ADVANCED,
-                  columns: defaultFields,
+                  // A brand-new personal workspace has no quantity-tracked assets.
+                  columns: defaultColumnsForWorkspace({
+                    hasQuantityAssets: false,
+                  }),
                   user: {
                     connect: {
                       id: USER_ID,
@@ -316,6 +319,27 @@ describe(createUserAccountForTesting.name, () => {
     expect(result).toEqual(authSession);
     expect(fetchAuthAdminUserAPI.size).toEqual(1);
     expect(fetchAuthTokenAPI.size).toEqual(1);
+  });
+
+  it("creates a personal workspace without PDF templates", async () => {
+    //@ts-expect-error missing vitest type
+    db.user.create.mockResolvedValue({
+      id: USER_ID,
+      email: USER_EMAIL,
+      username,
+      organizations: [{ id: "org-id" }],
+    });
+    //@ts-expect-error missing vitest type
+    db.$transaction.mockImplementationOnce((callback) => callback(db));
+
+    await createUserAccountForTesting(USER_EMAIL, USER_PASSWORD, username);
+
+    const { data } = vi.mocked(db.user.create).mock.calls.at(-1)![0];
+    const [personal] = (
+      data.organizations as { create: Record<string, unknown>[] }
+    ).create;
+    expect(personal.name).toBe("Personal");
+    expect(personal).not.toHaveProperty("pdfTemplates");
   });
 });
 

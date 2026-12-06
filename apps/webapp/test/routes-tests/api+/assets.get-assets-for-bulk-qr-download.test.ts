@@ -78,11 +78,13 @@ vi.mock("~/modules/team-member/service.server", () => ({
 // why: the query COUNT is the assertion, so the delegates have to be
 // observable — `qr.findMany` is the batched read under test, `findFirst` and
 // `$queryRaw` belong to the locked create that only a missing code should reach.
+// The lock answers with a row because every asset here is already filtered to
+// the caller's workspace, which is what the workspace-scoped lock checks.
 vi.mock("~/database/db.server", () => ({
   db: {
     asset: { findMany: vi.fn() },
     qr: { findMany: vi.fn(), findFirst: vi.fn() },
-    $queryRaw: vi.fn().mockResolvedValue([]),
+    $queryRaw: vi.fn().mockResolvedValue([{ id: "asset-0" }]),
     $transaction: vi.fn(),
   },
 }));
@@ -141,6 +143,12 @@ describe("bulk QR download", () => {
     // that threw after the reads.
     expect(response.data.error).toBeFalsy();
     expect(db.qr.findMany).toHaveBeenCalledTimes(1);
+    // Codes claimed by another workspace are left out of the prefetch.
+    expect(db.qr.findMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        OR: [{ organizationId: null }, { organizationId: expect.any(String) }],
+      }),
+    });
     // The per-asset lookup inside `generateQrObj` must not be reached, and no
     // asset here is missing a code, so nothing should be created either.
     expect(qrMocks.getQrByAssetId).not.toHaveBeenCalled();
@@ -161,6 +169,46 @@ describe("bulk QR download", () => {
     expect(qrMocks.createQr).toHaveBeenCalledTimes(1);
     // Still no per-asset lookup: the batched read is authoritative.
     expect(qrMocks.getQrByAssetId).not.toHaveBeenCalled();
+  });
+
+  it("returns a labels.csv row per asset, in the same order as the images", async () => {
+    (db.asset.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        ...assets[0],
+        category: { name: "Cameras" },
+        assetLocations: [{ location: { name: "Studio" } }],
+      },
+      { ...assets[1], category: null, assetLocations: [] },
+    ]);
+
+    const response = (await runLoader()) as unknown as {
+      data: {
+        error?: unknown;
+        assets: Array<Record<string, unknown>>;
+        labelsCsv: string;
+      };
+    };
+
+    expect(response.data.error).toBeFalsy();
+    expect(db.asset.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        select: expect.objectContaining({
+          category: { select: { name: true } },
+          assetLocations: expect.objectContaining({ take: 1 }),
+        }),
+      })
+    );
+    // Category and location travel only in the CSV, not the image payload.
+    expect(response.data.assets[0]).not.toHaveProperty("category");
+    expect(response.data.assets[0]).not.toHaveProperty("assetLocations");
+    // No shortener in the test environment: codes encode this server's /qr.
+    expect(
+      response.data.labelsCsv.replace(/^\uFEFF/, "").split("\r\n")
+    ).toEqual([
+      '"Asset name","SAM ID","QR ID","QR URL","Category","Location"',
+      '"Asset 0","SAM-0","qr-asset-0","http://localhost:3000/qr/qr-asset-0","Cameras","Studio"',
+      '"Asset 1","SAM-1","qr-asset-1","http://localhost:3000/qr/qr-asset-1","",""',
+    ]);
   });
 });
 
@@ -201,6 +249,8 @@ describe("bulk QR download select-all", () => {
         assetIds: ["all-selected"],
         currentSearchParams: expect.stringContaining("status=is%3AAVAILABLE"),
         settings: expect.objectContaining({ mode: "ADVANCED" }),
+        // An admin's list shows every asset, so select-all is not scoped.
+        bookableScope: null,
       })
     );
     // The filter syntax never reaches Prisma: assets are read by resolved id.
@@ -222,7 +272,10 @@ describe("bulk QR download select-all", () => {
     // The helper refuses a `custody` filter unless told "all"; an empty list
     // would turn an admin's valid filtered download into an empty one.
     expect(bulkMocks.resolveAssetIdsForBulkOperation).toHaveBeenCalledWith(
-      expect.objectContaining({ allowedTeamMemberIds: "all" })
+      expect.objectContaining({
+        allowedTeamMemberIds: "all",
+        custodySearchScope: "all",
+      })
     );
   });
 
@@ -248,6 +301,10 @@ describe("bulk QR download select-all", () => {
         settings: expect.objectContaining({ mode: "SIMPLE" }),
         // A restricted role never gets the unrestricted custody sentinel.
         allowedTeamMemberIds: [],
+        // Nor codes for assets outside the list it was shown.
+        bookableScope: { holderUserId: "user-1" },
+        // A custodian-name search matches only the caller's own custody.
+        custodySearchScope: { userId: "user-1" },
       })
     );
   });

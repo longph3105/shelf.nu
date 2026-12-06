@@ -26,6 +26,7 @@ import type {
 } from "~/modules/note/load-user-for-notes.server";
 export type { BasicUserName } from "~/modules/note/load-user-for-notes.server";
 import { NOTE_TYPE_FILTER_MAP } from "~/modules/note/note-filters";
+import { USER_NAME_SELECT } from "~/modules/user/fields";
 import {
   formatUnitCount,
   sanitizeUnitOfMeasureLabel,
@@ -134,6 +135,9 @@ export async function createNote(
 /**
  * Creates multiple notes with the same content.
  *
+ * A thin wrapper over {@link createNotesPerAsset}, which owns the ownership
+ * check, the insert and the error wrapping. An empty `assetIds` writes nothing.
+ *
  * `organizationId` is required and validated: every target asset must belong
  * to that organization before the notes are written (cross-org IDOR guard).
  *
@@ -159,20 +163,73 @@ export async function createNotes(
   },
   tx?: NotesTxClient
 ) {
+  // One implementation for both shapes: the ownership check, the insert and
+  // the error wrapping live in `createNotesPerAsset`.
+  return createNotesPerAsset(
+    {
+      notes: assetIds.map((assetId) => ({ assetId, content })),
+      type,
+      userId,
+      organizationId,
+    },
+    tx
+  );
+}
+
+/**
+ * Creates one note per asset, each with its own content, in a single insert.
+ *
+ * Use this instead of calling {@link createNotes} in a loop when the wording
+ * differs per asset (a unit count, the kit an asset arrived through). A loop
+ * costs one ownership check and one insert per asset, awaited in sequence, so
+ * a scan of fifty assets becomes a hundred round trips. This is one check over
+ * every asset and one insert, whatever the size of the batch.
+ *
+ * `organizationId` is required and validated: every target asset must belong
+ * to that organization before any note is written (cross-org IDOR guard).
+ *
+ * @param params.notes - The asset each note belongs to and its content
+ * @param params.type - Note type, `COMMENT` when omitted
+ * @param params.userId - The author the notes are attributed to
+ * @param params.organizationId - Caller's validated organization ID
+ * @param tx - Optional Prisma transaction client, so the guard and the write
+ *   commit with the surrounding mutation. Defaults to the global `db`.
+ * @returns The `createMany` result, or `{ count: 0 }` for an empty batch
+ * @throws {ShelfError} 400 if any asset is not in `organizationId`
+ */
+export async function createNotesPerAsset(
+  {
+    notes,
+    type,
+    userId,
+    organizationId,
+  }: {
+    notes: Array<{ assetId: Asset["id"]; content: Note["content"] }>;
+    type?: Note["type"];
+    userId: User["id"];
+    organizationId: string;
+  },
+  tx?: NotesTxClient
+) {
+  if (notes.length === 0) {
+    return { count: 0 };
+  }
+
+  // The guard dedupes: an asset can carry more than one note in a batch.
+  const assetIds = notes.map((note) => note.assetId);
+
   try {
     const client = tx ?? db;
 
     await assertAssetsBelongToOrg({ assetIds, organizationId }, tx);
 
-    const data = assetIds.map((id) => ({
-      content,
-      type: type || "COMMENT",
-      userId,
-      assetId: id,
-    }));
-
     return await client.note.createMany({
-      data,
+      data: notes.map((note) => ({
+        content: note.content,
+        type: type || "COMMENT",
+        userId,
+        assetId: note.assetId,
+      })),
     });
   } catch (cause) {
     throw new ShelfError({
@@ -515,7 +572,7 @@ export async function createKitChangeNote({
         { id: newKit.id, name: newKit.name.trim() },
         "updated"
       );
-      message = `${userLink} changed kit  from ${currentKitLink} to ${newKitLink}.`;
+      message = `${userLink} changed kit from ${currentKitLink} to ${newKitLink}.`;
     }
 
     /** User is adding asset to a kit for first time */
@@ -939,49 +996,70 @@ export async function createAssetValuationChangeNote({
 }
 
 /**
- * Create asset notes when assets are added to an audit
+ * The transaction client the audit asset-note helpers write through: the note
+ * client plus the user lookup that names the actor.
  */
-export async function createAssetNotesForAuditAddition({
-  assetIds,
-  userId,
-  audit,
-  organizationId,
-}: {
+export type AuditAssetNotesTxClient = NotesTxClient & {
+  user: {
+    findUnique: (args: {
+      where: { id: string };
+      select: { id: true } & typeof USER_NAME_SELECT;
+    }) => Promise<(UserNameFields & { id: string }) | null>;
+  };
+};
+
+/** Arguments shared by the audit asset-note helpers. */
+type AuditAssetNotesArgs = {
   assetIds: Asset["id"][];
   userId: User["id"];
   audit: Pick<AuditSession, "id" | "name">;
-  /** Caller's validated org — propagated to the note's asset ownership check */
+  /** Caller's validated org, propagated to the note's asset ownership check */
   organizationId: string;
-}) {
+};
+
+/**
+ * Writes one note per asset saying the user added it to, or removed it from,
+ * an audit. Writes nothing for an empty list or an unknown user.
+ */
+async function createAuditAssetNotes(
+  {
+    assetIds,
+    userId,
+    audit,
+    organizationId,
+    change,
+  }: AuditAssetNotesArgs & { change: "added" | "removed" },
+  tx?: AuditAssetNotesTxClient
+) {
   try {
-    const user = await db.user.findUnique({
+    const client = tx ?? db;
+    const user = await client.user.findUnique({
       where: { id: userId },
-      select: { id: true, firstName: true, lastName: true, displayName: true },
+      select: { id: true, ...USER_NAME_SELECT },
     });
 
     if (!user || assetIds.length === 0) return;
 
     const userLink = wrapUserLinkForNote(user);
-
     const auditLink = wrapLinkForNote(
       `/audits/${audit.id}/overview`,
       audit.name
     );
+    const content =
+      change === "added"
+        ? `${userLink} added asset to audit ${auditLink}.`
+        : `${userLink} removed asset from audit ${auditLink}.`;
 
-    const content = `${userLink} added asset to audit ${auditLink}.`;
-
-    await createNotes({
-      content,
-      type: "UPDATE",
-      userId,
-      assetIds,
-      organizationId,
-    });
+    await createNotes(
+      { content, type: "UPDATE", userId, assetIds, organizationId },
+      tx
+    );
   } catch (cause) {
     throw new ShelfError({
       cause,
-      message:
-        "Something went wrong while creating asset notes for audit addition",
+      message: `Something went wrong while creating asset notes for audit ${
+        change === "added" ? "addition" : "removal"
+      }`,
       additionalData: { userId, assetIds, auditId: audit.id },
       label,
     });
@@ -989,53 +1067,33 @@ export async function createAssetNotesForAuditAddition({
 }
 
 /**
- * Create asset notes when assets are removed from an audit
+ * Creates asset notes when assets are added to an audit.
+ *
+ * @param args - The assets, the acting user, the audit and the workspace
+ * @param tx - The transaction that adds the assets, so the notes commit or
+ *   roll back with it; defaults to the global `db`
+ * @throws {ShelfError} If an asset is outside the workspace or the write fails
  */
-export async function createAssetNotesForAuditRemoval({
-  assetIds,
-  userId,
-  audit,
-  organizationId,
-}: {
-  assetIds: Asset["id"][];
-  userId: User["id"];
-  audit: Pick<AuditSession, "id" | "name">;
-  /** Caller's validated org — propagated to the note's asset ownership check */
-  organizationId: string;
-}) {
-  try {
-    const user = await db.user.findUnique({
-      where: { id: userId },
-      select: { id: true, firstName: true, lastName: true, displayName: true },
-    });
+export function createAssetNotesForAuditAddition(
+  args: AuditAssetNotesArgs,
+  tx?: AuditAssetNotesTxClient
+) {
+  return createAuditAssetNotes({ ...args, change: "added" }, tx);
+}
 
-    if (!user || assetIds.length === 0) return;
-
-    const userLink = wrapUserLinkForNote(user);
-
-    const auditLink = wrapLinkForNote(
-      `/audits/${audit.id}/overview`,
-      audit.name
-    );
-
-    const content = `${userLink} removed asset from audit ${auditLink}.`;
-
-    await createNotes({
-      content,
-      type: "UPDATE",
-      userId,
-      assetIds,
-      organizationId,
-    });
-  } catch (cause) {
-    throw new ShelfError({
-      cause,
-      message:
-        "Something went wrong while creating asset notes for audit removal",
-      additionalData: { userId, assetIds, auditId: audit.id },
-      label,
-    });
-  }
+/**
+ * Creates asset notes when assets are removed from an audit.
+ *
+ * @param args - The assets, the acting user, the audit and the workspace
+ * @param tx - The transaction that removes the assets, so the notes commit or
+ *   roll back with it; defaults to the global `db`
+ * @throws {ShelfError} If an asset is outside the workspace or the write fails
+ */
+export function createAssetNotesForAuditRemoval(
+  args: AuditAssetNotesArgs,
+  tx?: AuditAssetNotesTxClient
+) {
+  return createAuditAssetNotes({ ...args, change: "removed" }, tx);
 }
 
 /** Human-readable label for ConsumptionType values */

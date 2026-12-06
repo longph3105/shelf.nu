@@ -98,6 +98,7 @@ model User {
   userOrganizations  UserOrganization[]
   bookings           Booking[]          @relation("creator")
   custodies          Booking[]          @relation("custodian")
+  approvedBookings   Booking[]          @relation("bookingApprover")
   createdKits        Kit[]
   tierId             TierId             @default(free)
   tier               Tier               @relation(fields: [tierId], references: [id])
@@ -105,7 +106,10 @@ model User {
   contact            UserContact?
   businessIntel      UserBusinessIntel?
   auditsCreated      AuditSession[]
+  assetImports       AssetImport[]
   auditAssignments   AuditAssignment[]
+  problemReports     ProblemReport[] @relation("ProblemReportReporter")
+  resolvedProblemReports ProblemReport[] @relation("ProblemReportResolver")
   auditAssetsScanned AuditAsset[]
   auditScans         AuditScan[]
   auditImagesUploaded AuditImage[] @relation("AuditImageUploader")
@@ -121,6 +125,10 @@ model User {
 
   // Native-app SSO web-delegated login — single-use session-handoff codes
   mobileAuthCodes MobileAuthCode[]
+
+  // Companion-app push notifications: the devices to reach, and the switches
+  pushTokens             PushToken[]
+  notificationPreference NotificationPreference?
 
   // Updates feature
   createdUpdates Update[]
@@ -256,6 +264,11 @@ model Asset {
   // to/below minQuantity (alert sent), cleared when it recovers above. Prevents
   // re-alerting on every subsequent decrement while already low.
   lowStockNotifiedAt DateTime?
+  // When the stock ledger (`ConsumptionLog.stockChange`) started recording
+  // every change to this pool: its creation, or the first change for a pool
+  // that existed before (see `OPENING_BALANCE`). NULL until then, and always
+  // for INDIVIDUAL assets.
+  stockLedgerStartedAt DateTime?
 
   // Datetime
   createdAt DateTime @default(now())
@@ -279,6 +292,7 @@ model Asset {
   qrCodes      Qr[]
   barcodes     Barcode[]              @relation("AssetBarcodes")
   reports      ReportFound[]
+  problemReports ProblemReport[]
   tags         Tag[]
   customFields AssetCustomFieldValue[]
   bookingAssets   BookingAsset[]
@@ -357,6 +371,9 @@ enum ConsumptionCategory {
   LOSS // Items reported lost or missing (will not be returned)
   CONSUME // Items used as intended (ONE_WAY consumables — e.g. AA batteries, latex gloves)
   DAMAGE // Items returned but unusable — distinct from LOSS for reporting
+  MOVE // Units moved between locations, or between a location and the unplaced units. One row per side; the total does not change
+  INITIAL // Stock the asset was created with (create form, import)
+  OPENING_BALANCE // Stock held at each location when the ledger started for a pool that existed before it
 }
 
 model AssetFilterPreset {
@@ -407,6 +424,43 @@ model AssetIndexSettings {
   @@unique([userId, organizationId])
   // Index for foreign key
   @@index([organizationId])
+}
+
+/// The kind of PDF a PdfTemplate lays out. Only the booking PDF has saved
+/// layouts today; the check-in receipt and the audit receipt can join as new
+/// kinds.
+enum PdfTemplateKind {
+  BOOKING
+}
+
+/// A saved layout for a generated PDF, kept per team workspace under a name:
+/// which columns, rows and header lines print, and in what order the rows
+/// come. A row is a layout, not a generated file; the person generating a PDF
+/// picks a template by name.
+model PdfTemplate {
+  id   String          @id @default(cuid())
+  name String
+  kind PdfTemplateKind @default(BOOKING)
+
+  /// The layout's switches. Read through `parseBookingTemplateConfig`,
+  /// which fills any key a stored row lacks from the Checklist template's
+  /// values.
+  config Json @default("{}")
+
+  /// The template the PDF dialog offers first. One per workspace and kind,
+  /// enforced by a partial unique index in raw SQL (migration
+  /// 20261103120000_add_pdf_templates). Names are also unique per workspace
+  /// and kind ignoring case, through an expression index in the same
+  /// migration.
+  isDefault Boolean @default(false)
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  organizationId String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([organizationId, kind, name])
 }
 
 enum AssetIndexMode {
@@ -468,6 +522,11 @@ model AssetModel {
   defaultCategoryId String?
   defaultCategory   Category? @relation(fields: [defaultCategoryId], references: [id])
   defaultValuation  Float?
+
+  /// Default custom field values. Like the category and valuation defaults,
+  /// each one fills the matching field only when it is empty, at the moment
+  /// an asset joins this model. Nothing stays linked afterwards.
+  customFieldDefaults AssetModelCustomFieldDefault[]
 
   // Relationships
   assets         Asset[]
@@ -598,6 +657,9 @@ model Note {
   userId  String?
   asset   Asset   @relation(fields: [assetId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   assetId String
+
+  // Set on the history line of a problem report
+  problemReport ProblemReport?
 
   // Indexes for foreign keys
   @@index([assetId])
@@ -778,6 +840,56 @@ model ReportFound {
   @@index([kitId])
 }
 
+// A problem a workspace member reported on an asset ("Report an issue").
+// The record of the report; the asset's history line is the linked note.
+// The report lives and dies with that line: deleting the note deletes the
+// report, so the text is never kept where its history line is gone.
+model ProblemReport {
+  id      String @id @default(cuid())
+  // The text as the member typed it, line breaks included. Rows copied from
+  // a history note that had no report hold the note's one-line text instead.
+  content String
+
+  // Datetime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relationships
+  asset   Asset  @relation(fields: [assetId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  assetId String
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  organizationId String
+
+  // The member who reported it. Null only if their user row is removed; a
+  // deleted account keeps its anonymised row, as it does for notes.
+  reporter   User?   @relation("ProblemReportReporter", fields: [reporterId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  reporterId String?
+
+  // A report is open until someone who runs the workspace marks it resolved.
+  // `resolvedAt` null means open; reopening clears both columns. Read
+  // `resolvedAt` to decide the status, never `resolvedBy`: that one is also
+  // null when the resolver's user row is removed.
+  resolvedAt   DateTime?
+  resolvedBy   User?     @relation("ProblemReportResolver", fields: [resolvedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  resolvedById String?
+
+  // The asset history line written with the report. Required: a report
+  // never exists without its line, and deleting the line deletes the report.
+  note   Note   @relation(fields: [noteId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  noteId String @unique
+
+  // Indexes for foreign keys
+  @@index([assetId])
+  @@index([organizationId])
+  @@index([reporterId])
+  @@index([resolvedById])
+  // The workspace list reads newest first with id as the tiebreaker, in
+  // every status view. `resolvedAt` is left out on purpose: Postgres does not
+  // read an index in order past an IS NULL column, so it would sort anyway.
+  @@index([organizationId, createdAt(sort: Desc), id(sort: Desc)])
+}
+
 enum ErrorCorrection {
   L
   M
@@ -927,6 +1039,10 @@ model Location {
   @@index([organizationId, parentId])
   // Trigram index for substring search from the asset-list search bar
   @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, name: "Location_name_trgm_idx")
+  // Trigram indexes for the locations index search, which also matches
+  // description and address with ILIKE '%term%'
+  @@index([description(ops: raw("gin_trgm_ops"))], type: Gin, name: "Location_description_trgm_idx")
+  @@index([address(ops: raw("gin_trgm_ops"))], type: Gin, name: "Location_address_trgm_idx")
 }
 
 // Master data for roles
@@ -1069,6 +1185,9 @@ model Organization {
   selfServiceCanSeeBookings Boolean @default(false) // If true, the self service users can see bookings that are not theirs
   baseUserCanSeeCustody     Boolean @default(false) // If true, the base users can see the custody of assets inside the organization
   baseUserCanSeeBookings    Boolean @default(false) // If true, the base users can see the bookings that are not theirs
+  // Owner-only switch. When true, managers may add and edit assets and kits,
+  // update locations and link codes (the grants live in @shelf/permissions WORKSPACE_GRANTS)
+  managersCanEditAssets     Boolean @default(false)
 
   // Barcode add-on (per-organization, managed via Stripe subscription)
   barcodesEnabled   Boolean   @default(false) // If true, this organization can use barcode functionality
@@ -1104,6 +1223,9 @@ model Organization {
 
   auditSessions      AuditSession[]
   auditImages        AuditImage[]
+  assetImports       AssetImport[]
+  linkPreviews       LinkPreview[]
+  pdfTemplates       PdfTemplate[]
 
   usersWithLastSelected User[] @relation("lastSelectedOrg")
   
@@ -1112,6 +1234,7 @@ model Organization {
   roleChangeLogs  RoleChangeLog[]
   teamMemberNotes     TeamMemberNote[]
   activityEvents      ActivityEvent[]
+  problemReports      ProblemReport[]
 
 
   // Migration flag to track if sequential IDs have been generated for this organization's existing assets
@@ -1299,6 +1422,9 @@ model TierLimit {
   canExportAssets      Boolean  @default(false)
   canImportNRM         Boolean  @default(false)
   canHideShelfBranding Boolean  @default(false)
+  canUseReports        Boolean  @default(false)
+  canUseRecurringReminders Boolean @default(false)
+  canUsePushNotifications Boolean @default(false)
   maxCustomFields      Int      @default(0)
   maxOrganizations     Int      @default(1)
   createdAt            DateTime @default(now())
@@ -1314,6 +1440,9 @@ model CustomTierLimit {
   canExportAssets      Boolean  @default(true)
   canImportNRM         Boolean  @default(true)
   canHideShelfBranding Boolean  @default(true)
+  canUseReports        Boolean  @default(true)
+  canUseRecurringReminders Boolean @default(true)
+  canUsePushNotifications Boolean @default(true)
   maxCustomFields      Int      @default(1000)
   maxOrganizations     Int      @default(1)
   isEnterprise         Boolean  @default(false) // Set this to true for enterprise users. It is used to control some visuals in the app
@@ -1328,8 +1457,11 @@ model CustomField {
   required Boolean @default(false)
   active   Boolean @default(true)
 
-  type    CustomFieldType @default(TEXT)
+  type    CustomFieldType   @default(TEXT)
   options String[]
+  /// How a TEXT field's values are read. LINK requires a web link in every
+  /// value; any other type stays PLAIN (enforced by a CHECK constraint).
+  format  CustomFieldFormat @default(PLAIN)
 
   // Relationships
   organization   Organization @relation(fields: [organizationId], references: [id], onUpdate: Cascade, onDelete: Cascade)
@@ -1363,6 +1495,13 @@ enum CustomFieldType {
   NUMBER
 }
 
+/// The format of a TEXT custom field. Unlike the type, it can change after the
+/// field exists.
+enum CustomFieldFormat {
+  PLAIN
+  LINK
+}
+
 model AssetCustomFieldValue {
   id String @id @default(cuid())
 
@@ -1382,6 +1521,37 @@ model AssetCustomFieldValue {
 
   @@index([assetId, customFieldId], name: "AssetCustomFieldValue_lookup_idx")
   // Index for foreign key
+  @@index([customFieldId])
+}
+
+/// A custom field value an AssetModel gives the assets that join it.
+///
+/// `value` has the exact shape of `AssetCustomFieldValue.value`, so filling an
+/// asset is a plain copy. Rows cascade away with their model or field.
+model AssetModelCustomFieldDefault {
+  id String @id @default(cuid())
+
+  value Json
+
+  assetModel   AssetModel @relation(fields: [assetModelId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  assetModelId String
+
+  // Deliberately a plain column without a Prisma `@relation`: the migration
+  // creates the FK to `CustomField("id")` with `ON DELETE CASCADE`, but a
+  // back-relation on `CustomField` pushes the extended client's generics past
+  // TS's recursion limit (TS2321) in `organization/service.server`. Services
+  // read the field rows with a second query keyed on these ids. Because the
+  // schema does not describe the FK, `prisma migrate dev` treats it as drift
+  // and generates a drop for it. `pnpm db:prepare-migration` then runs
+  // `src/post-migration.ts`, which strips that drop because the FK is listed in
+  // `PROTECTED_FOREIGN_KEYS` (`src/protected-indexes.ts`). Plain
+  // `prisma migrate dev` keeps the drop.
+  customFieldId String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([assetModelId, customFieldId])
   @@index([customFieldId])
 }
 
@@ -1620,7 +1790,7 @@ model ConsumptionLog {
   asset     Asset               @relation(fields: [assetId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   assetId   String
   category  ConsumptionCategory
-  quantity  Int // Always positive. Direction determined by category (Decision #9).
+  quantity  Int // Always positive (Decision #9). The direction is the sign of `stockChange`.
   note      String?
 
   performedBy User   @relation(fields: [userId], references: [id])
@@ -1646,10 +1816,12 @@ model ConsumptionLog {
   // `ON DELETE SET NULL` so removing a BookingAsset row doesn't lose
   // history — the log stays but loses its per-row attribution.
   //
-  // Legacy rows (pre-Polish-6, pre-this-migration) keep `NULL` and are
-  // handled by a greedy-fill fallback in readers (kit-driven slices
-  // attribute first, then standalone) so existing bookings still
-  // render sensibly.
+  // `NULL` when the writer did not name a row: rows from before per-row
+  // attribution, and check-ins that send only asset ids. Readers place
+  // those with `attributeDispositionsByBookingAsset`
+  // (`apps/webapp/app/modules/booking/checkout-attribution.ts`):
+  // standalone slice first, then kit-driven ones. Every reader uses that
+  // one order, so the stock reads and the booking surfaces agree.
   bookingAssetId String?
 
   // The location the units left or arrived at, when the movement had one:
@@ -1658,6 +1830,18 @@ model ConsumptionLog {
   // the unplaced units and for rows written before the column existed.
   location   Location? @relation(fields: [locationId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   locationId String?
+
+  // The signed change this row made to the stock held at `locationId`:
+  // positive when units arrived, negative when they left, 0 for a CHECKOUT or
+  // RETURN, which hands units out or takes them back without changing stock.
+  // Where it is non-zero, a NULL `locationId` means the unplaced units, never
+  // "unknown". From the asset's `stockLedgerStartedAt` on, the rows sum to the
+  // live stock: per location to the manual `AssetLocation.quantity`, with a
+  // NULL location to the unplaced units, and in total to `Asset.quantity`.
+  // Written only through `recordStockChanges`
+  // (`modules/consumption-log/stock-ledger.server.ts`). NULL on rows written
+  // before the ledger recorded every change.
+  stockChange Int?
 
   // Datetime
   createdAt DateTime @default(now())
@@ -1906,13 +2090,25 @@ model Booking {
   // When a booking is auto-archived, we store the timestamp here
   autoArchivedAt DateTime? @db.Timestamptz(3)
 
-  // True when the booking was archived directly from RESERVED — i.e. its end
-  // date passed without ever being checked out/in. Such bookings were never
-  // "returned", so return-behaviour reports (e.g. Booking Compliance) must
-  // exclude them. Bookings archived from COMPLETE keep the default `false`.
+  // True when the booking was archived before any check-out: from RESERVED
+  // (its end date passed unused) or from DRAFT ("Discard draft"). Such bookings
+  // were never "returned", so return-behaviour reports (e.g. Booking
+  // Compliance) must exclude them. Bookings archived from COMPLETE keep the
+  // default `false`.
   archivedWithoutCheckin Boolean @default(false)
 
   cancellationReason String?
+
+  // Approval of the reservation request. Stamped at reserve time when the
+  // org does not require approval for the reserving role (self-approved),
+  // or by an explicit Approve action when it does. NULL on a RESERVED
+  // booking whose org requires approval = pending approval (derived, there
+  // is no PENDING status). Cleared when the booking is reverted to draft.
+  // Bookings that predate the feature were stamped once by migration
+  // 20261110120100_backfill_booking_approval; `approvedById` is empty there.
+  approvedAt   DateTime? @db.Timestamptz(3)
+  approvedBy   User?     @relation("bookingApprover", fields: [approvedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  approvedById String?
 
   // Per-booking notification recipients (team members who receive all email updates for this booking)
   notificationRecipients TeamMember[] @relation("BookingNotificationRecipients")
@@ -1921,6 +2117,7 @@ model Booking {
   @@index([creatorId])
   @@index([custodianTeamMemberId])
   @@index([custodianUserId])
+  @@index([approvedById])
   @@index([organizationId])
   // Speeds up status filtering when joining from Asset → Booking
   // (e.g. fetching ONGOING/OVERDUE bookings for asset custodian display)
@@ -1950,6 +2147,16 @@ model BookingSettings {
   // without ever being checked out (for teams that use bookings as a reservation
   // calendar and don't check out/in). Reuses autoArchiveDays for the delay.
   autoArchiveExpiredReservations Boolean @default(false)
+
+  // Booking approval, per requesting role. When on for a role, a reservation
+  // made by a member of that role lands as a request (approvedAt null) that an
+  // owner, administrator or manager approves before the gear goes out.
+  // Approval is data on the booking (approvedAt/approvedById), NOT a status:
+  // RESERVED stays the only held state and conflict semantics are unchanged.
+  // Both are off by default: approval is opt-in per workspace, and a
+  // workspace that never turns a switch on sees no change.
+  requireApprovalForBase        Boolean @default(false)
+  requireApprovalForSelfService Boolean @default(false)
 
   requireExplicitCheckinForAdmin      Boolean @default(false) // When true, admins must use explicit check-in (scanner) instead of quick check-in
   requireExplicitCheckinForSelfService Boolean @default(false) // When true, self-service users must use explicit check-in (scanner) instead of quick check-in
@@ -2096,6 +2303,56 @@ model MobileAuthCode {
   @@index([userId])
   // For periodic cleanup of expired, unredeemed rows
   @@index([expiresAt])
+}
+
+/// The operating system a companion-app push token was issued for.
+enum DevicePlatform {
+  IOS
+  ANDROID
+}
+
+/// One Expo push token per installed companion app. A token identifies a
+/// device, not a person: when someone else signs in on the same phone, the
+/// row moves to them. Pushes go only to rows where `disabledAt` is null.
+/// @see apps/webapp/app/modules/push/service.server.ts
+model PushToken {
+  id String @id @default(cuid())
+
+  // The `ExponentPushToken[...]` string the Expo push service addresses.
+  token String @unique
+
+  platform   DevicePlatform
+  deviceName String?
+  appVersion String?
+
+  // Refreshed on every registration, so stale devices are visible.
+  lastSeenAt DateTime
+
+  // Set when Expo reports the device as no longer registered.
+  disabledAt DateTime?
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  userId String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+/// A person's push notification switches. A missing row means every switch
+/// is on, so no backfill is needed. The three category columns are named
+/// after `PushCategory` in apps/webapp/app/modules/push/types.ts.
+model NotificationPreference {
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  userId String @id
+
+  pushEnabled       Boolean @default(true)
+  bookings          Boolean @default(true)
+  audits            Boolean @default(true)
+  stockAndReminders Boolean @default(true)
+
+  updatedAt DateTime @updatedAt
 }
 
 model Kit {
@@ -2271,12 +2528,34 @@ model AssetLocation {
   @@index([assetKitId])
 }
 
+// Units for reminder recurrence cadences ("every N <unit>"). Stored as
+// unit + interval (not presets) so future custom cadences need no migration.
+enum ReminderRecurrenceUnit {
+  DAY
+  WEEK
+  MONTH
+  YEAR
+}
+
 model AssetReminder {
   id                       String       @id @default(cuid())
   name                     String
   message                  String
   alertDateTime            DateTime
   activeSchedulerReference String?
+
+  // Recurrence (null unit/interval = one-shot reminder, the default). For an
+  // active recurring reminder, alertDateTime always holds the NEXT occurrence:
+  // the worker advances it in place each time the reminder fires, keeping every
+  // "upcoming" surface and the status/edit/cancel guards correct without forks.
+  recurrenceUnit     ReminderRecurrenceUnit?
+  recurrenceInterval Int?
+  // IANA zone captured from client hints at create/edit so "every month at
+  // 09:00" stays wall-clock-stable across DST. Null = UTC math (legacy rows).
+  recurrenceTimezone String?
+  // Optional series end (inclusive). Null = repeat until deleted.
+  recurrenceEndsAt DateTime?
+
   organization             Organization @relation(fields: [organizationId], references: [id])
   organizationId           String
   asset                    Asset        @relation(fields: [assetId], references: [id], onDelete: Cascade)
@@ -2521,6 +2800,113 @@ model AuditSession {
   @@index([status, createdAt])
 }
 
+/// Lifecycle of a background asset import.
+enum AssetImportStatus {
+  /// Parsed and validated, waiting for the user to confirm. Never processed.
+  DRAFT
+  /// Confirmed; a job is on the queue.
+  QUEUED
+  /// A worker is processing it.
+  RUNNING
+  /// Every row imported.
+  COMPLETED
+  /// A step exhausted its retries or stalled. Can be resumed.
+  FAILED
+}
+
+/// Which step of the background import runs next (or failed).
+enum AssetImportPhase {
+  /// Claim QR codes and find-or-create categories, locations, tags, kits,
+  /// custodians, custom fields and asset models.
+  PREPARE
+  /// Create assets, one chunk per job.
+  ROWS
+  /// Assign kit custody, mark complete, send the email.
+  FINALIZE
+}
+
+/// One CSV content import. Holds the parsed rows from preview until the import
+/// completes, so the job imports exactly the file the user previewed.
+/// A partial unique index on (organizationId) WHERE status IN (QUEUED, RUNNING) allows one
+/// active import per workspace. Prisma cannot express it; it lives in migration
+/// 20261015120100_asset_import_one_active_per_workspace.
+model AssetImport {
+  id             String            @id @default(cuid())
+  status         AssetImportStatus @default(DRAFT)
+  phase          AssetImportPhase  @default(PREPARE)
+  fileName       String?
+  totalRows      Int
+  /// Rows committed so far. Advanced in the same transaction as each chunk.
+  processedRows  Int               @default(0)
+  /// Parsed rows (`StoredImportRow[]`). Cleared when the import completes.
+  rows           Json?
+  /// Name to id maps written by the PREPARE step (`ResolvedImportEntities`).
+  resolved       Json?
+  canUseBarcodes Boolean           @default(false)
+  /// User-facing reason the import failed. Null unless status is FAILED.
+  errorMessage   String?
+  /// Rows imported without a conflicting piece (`ImportWarning[]`), capped at 500.
+  warnings       Json?
+  /// Exact number of warnings, including any beyond the stored cap.
+  warningCount   Int               @default(0)
+  /// A step holds the import until this time. Null when no step is running.
+  lockedUntil    DateTime?
+  confirmedAt    DateTime?
+  startedAt      DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  createdBy      User         @relation(fields: [createdById], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  createdById    String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  organizationId String
+
+  @@index([organizationId, status])
+  @@index([createdById, organizationId, status])
+}
+
+/// What Shelf knows about one web link used in a workspace's custom fields,
+/// keyed by its `LinkKey` from @shelf/links. Two writers on disjoint columns:
+/// the link preview job (fetch columns) and people (customTitle).
+model LinkPreview {
+  id             String              @id @default(cuid())
+  /// `LinkKey` from @shelf/links, never a raw field value. At most 2048
+  /// characters (CHECK constraint in the migration).
+  url            String
+  pageTitle      String?
+  /// Null until the first fetch finishes.
+  outcome        LinkPreviewOutcome?
+  attempts       Int                 @default(0)
+  fetchedAt      DateTime?
+  /// When the link may be fetched next; null means never again. A claim moves
+  /// it a few minutes ahead, which is also the lease on a fetch in flight.
+  nextFetchAt    DateTime?           @default(now())
+  /// The name a person gave the link in this workspace; wins over pageTitle.
+  customTitle    String?
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  organizationId String
+
+  @@unique([organizationId, url])
+}
+
+/// How the last fetch of a link's page went.
+enum LinkPreviewOutcome {
+  /// The page has a title.
+  TITLE
+  /// The page answered but has no title, or is not an HTML page.
+  NO_TITLE
+  /// The link needs a signed-in user.
+  SIGN_IN
+  /// A bot challenge or refusal stood in the way.
+  BLOCKED
+  /// The page could not be reached, or the address is not allowed.
+  UNREACHABLE
+}
+
 model AuditAssignment {
   id String @id @default(cuid())
 
@@ -2557,6 +2943,24 @@ model AuditAsset {
   scannedAt DateTime?
   metadata  Json?
 
+  /// Units the audit expects to find, snapshotted when the row is created: the
+  /// units in the audit's scope (placed at its locations, held in its kits, or
+  /// held by its person; at most `Asset.quantity`), or `Asset.quantity` when
+  /// none are in scope or the audit has no scope. Null for INDIVIDUAL assets,
+  /// which count as one.
+  ///
+  /// A snapshot, not a live read: stock that moves during the audit must not
+  /// move the target the auditor is counting against.
+  expectedQuantity Int?
+  /// Units the auditor counted. Null until a quantity-tracked asset is
+  /// counted, and always null for INDIVIDUAL assets. A FOUND row with a count
+  /// below `expectedQuantity` is a shortfall: the status stays FOUND (the pool
+  /// was located), the gap is this number.
+  ///
+  /// Both columns are non-negative, enforced by CHECK constraints in raw SQL
+  /// (migration `20261104120000_add_audit_asset_quantities`).
+  foundQuantity    Int?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -2567,6 +2971,7 @@ model AuditAsset {
   @@unique([auditSessionId, assetId])
   @@index([status])
   @@index([scannedById])
+  @@index([assetId])
 }
 
 model AuditScan {
@@ -2635,6 +3040,15 @@ model AuditImage {
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   organizationId String
 
+  /// When the photo was taken, from its EXIF data (or the phone app's copy of
+  /// it). Null when the photo carried no usable date. EXIF can be edited, so
+  /// this is the best signal available, not proof.
+  capturedAt DateTime?
+
+  /// How the photo reached Shelf. Null only for photos uploaded before this
+  /// field existed; a phone upload with no or an unknown source is PHONE.
+  captureSource AuditImageCaptureSource?
+
   // Datetime
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2644,6 +3058,19 @@ model AuditImage {
   @@index([auditAssetId])
   @@index([organizationId])
   @@index([uploadedById])
+}
+
+/// How an audit photo reached Shelf, as reported by the client. The phone app
+/// reports CAMERA only for its own camera, which cannot hand back an old
+/// picture, so it is the strongest evidence short of a modified client; a
+/// library photo's date is only what its file claims; the web app cannot tell
+/// a camera shot from a file; PHONE is a phone app version that does not say
+/// which.
+enum AuditImageCaptureSource {
+  CAMERA
+  LIBRARY
+  WEB_UPLOAD
+  PHONE
 }
 
 /// How a membership's role came to change.
@@ -2760,9 +3187,18 @@ enum ActivityAction {
   ASSET_MIN_QUANTITY_CHANGED
   ASSET_CUSTOM_FIELD_CHANGED
   ASSET_PREFERRED_BARCODE_CHANGED
+  ASSET_AVAILABLE_TO_BOOK_CHANGED
   ASSET_ARCHIVED
   ASSET_UNARCHIVED
   ASSET_DELETED
+  // A member reported a problem on the asset; `meta.problemReportId` names
+  // the `ProblemReport` row. The report text is never copied into the event.
+  // The hourly report limit counts these events per actor and workspace.
+  ASSET_PROBLEM_REPORTED
+  // A problem report was marked resolved, or put back to open. Same shape:
+  // `meta.problemReportId` names the row, the text is never copied.
+  ASSET_PROBLEM_RESOLVED
+  ASSET_PROBLEM_REOPENED
 
   // Custody
   CUSTODY_ASSIGNED
@@ -2780,6 +3216,9 @@ enum ActivityAction {
   BOOKING_PARTIAL_CHECKOUT
   BOOKING_CANCELLED
   BOOKING_ARCHIVED
+  // A reservation request approved for check-out; the booking stays RESERVED,
+  // so this is the only structured trace of the decision.
+  BOOKING_APPROVED
 
   // Booking — model-level reservations (Book-by-Model). The reserved
   // `AssetModel` travels in `meta.assetModelId` because ActivityEvent has no

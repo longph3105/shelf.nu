@@ -32,6 +32,7 @@ import { setSelectedOrganizationIdCookie } from "~/modules/organization/context.
 import { getUserByID } from "~/modules/user/service.server";
 import styles from "~/styles/layout/custom-modal.css?url";
 import { appendToMetaTitle } from "~/utils/append-to-meta-title";
+import { getClientHint } from "~/utils/client-hints";
 import { setCookie } from "~/utils/cookies.server";
 import { sendNotification } from "~/utils/emitter/send-notification.server";
 import { makeShelfError, ShelfError } from "~/utils/error";
@@ -45,9 +46,14 @@ import {
 } from "~/utils/permissions/permission.data";
 import { requirePermission } from "~/utils/roles.server";
 import { intersected } from "~/utils/utils";
+import { MAX_LIST_ITEMS } from "~/utils/zod";
 
 const updateBookingSchema = z.object({
-  assetIds: z.string().array().min(1, "At least one asset is required."),
+  assetIds: z
+    .string()
+    .array()
+    .max(MAX_LIST_ITEMS)
+    .min(1, "At least one asset is required."),
   bookingId: z.string().min(1, "Please select a booking."),
   quantity: z.coerce.number().int().positive().optional(),
 });
@@ -211,6 +217,7 @@ export async function action({ context, request, params }: ActionFunctionArgs) {
       quantities,
       // Re-checks the add rule against the locked booking status.
       access,
+      hints: getClientHint(request),
     });
 
     const actor = wrapUserLinkForNote({ ...user, id: authSession.userId });

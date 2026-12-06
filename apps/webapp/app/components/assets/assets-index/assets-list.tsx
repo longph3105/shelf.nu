@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { useEffect, useMemo } from "react";
+import { ASSET_QUANTITY_FIGURE_LABELS } from "@shelf/labels";
 import { m } from "framer-motion";
 import { useSetAtom } from "jotai";
 import { Package } from "lucide-react";
@@ -27,7 +28,14 @@ import { useAssetIndexColumns } from "~/hooks/use-asset-index-columns";
 import { useAssetIndexView } from "~/hooks/use-asset-index-view";
 import { useCurrentOrganization } from "~/hooks/use-current-organization";
 import { useDisabled } from "~/hooks/use-disabled";
-import { useIsUserAssetsPage } from "~/hooks/use-is-user-assets-page";
+import {
+  useIsUserAssetsPage,
+  useUserAssetsPageHolderId,
+} from "~/hooks/use-is-user-assets-page";
+import {
+  type ListContextLinkState,
+  useListContextLinkState,
+} from "~/hooks/use-list-context";
 import { useOrganizationRoles } from "~/hooks/use-organization-roles";
 import { useViewportHeight } from "~/hooks/use-viewport-height";
 import type { AssetsFromViewItem } from "~/modules/asset/types";
@@ -35,6 +43,7 @@ import { getPrimaryLocation, isQuantityTracked } from "~/modules/asset/utils";
 import type { AssetModelRollupRow } from "~/modules/asset-model/rollup.server";
 import { resolveDisplayCode } from "~/modules/barcode/display";
 import { formatCustodyList } from "~/modules/custody/utils";
+import { LIST_DETAIL_PATH } from "~/modules/list-navigation/list-context";
 import type { AssetIndexLoaderData } from "~/routes/_layout+/assets._index";
 import { isPersonalOrg } from "~/utils/organization";
 import {
@@ -57,8 +66,9 @@ import { AssetIndexFilters } from "./filters";
 import { ListItemTagsColumn } from "./list-item-tags-column";
 import BookSelectedModelsDropdown from "./model-booking/book-selected-models-dropdown";
 import { getUnselectableModelRows } from "./model-booking/unselectable-model-rows";
+import { resolveQuantityCellText } from "./quantity-cell-text";
 import { useAssetAvailabilityData } from "./use-asset-availability-data";
-import AvailabilityCalendar from "../../availability-calendar/availability-calendar";
+import { LazyAvailabilityCalendar } from "../../availability-calendar/availability-calendar.lazy";
 import { ResourceTitleLink } from "../../availability-calendar/resource-title-link";
 import { CategoryBadge } from "../category-badge";
 
@@ -98,6 +108,7 @@ export const AssetsList = ({
   disableBulkActions,
   wrapperClassName,
   titleContent,
+  withListContext = false,
 }: {
   customEmptyStateContent?: ListProps["customEmptyStateContent"];
   disableTeamMemberFilter?: boolean;
@@ -109,6 +120,12 @@ export const AssetsList = ({
    * loader ignores `?archived=`, where that menu would change nothing.
    */
   titleContent?: ListProps["titleContent"];
+  /**
+   * Rows carry this list's search in history state, so the asset page they
+   * open can step through the list with its previous/next arrows. Only the
+   * asset index sets it: the neighbours lookup replays the index's own query.
+   */
+  withListContext?: boolean;
 }) => {
   const {
     items,
@@ -117,6 +134,7 @@ export const AssetsList = ({
     totalModels,
     totalAssetModels,
     locale,
+    perPage,
   } = useLoaderData<AssetIndexLoaderData>();
   // We use the hook because it handles optimistic UI
   const {
@@ -128,7 +146,17 @@ export const AssetsList = ({
   const columns = useAssetIndexColumns();
   // Memoize so the object reference stays stable across re-renders,
   // allowing React.memo on AdvancedAssetRow to work effectively.
-  const advancedExtraProps = useMemo(() => ({ columns }), [columns]);
+  const listContextLinkState = useListContextLinkState("asset", perPage);
+  const linkState = withListContext ? listContextLinkState : undefined;
+  const advancedExtraProps = useMemo(
+    () => ({ columns, linkState }),
+    [columns, linkState]
+  );
+  const holderUserId = useUserAssetsPageHolderId();
+  const simpleExtraProps = useMemo(
+    () => (linkState || holderUserId ? { linkState, holderUserId } : undefined),
+    [linkState, holderUserId]
+  );
   const { isMd } = useViewportHeight();
   const isUserPage = useIsUserAssetsPage();
   const roles = useOrganizationRoles();
@@ -291,7 +319,9 @@ export const AssetsList = ({
         </Th>
       </When>
       <Th>Location</Th>
-      <Th>Quantity</Th>
+      <Th className="whitespace-nowrap">
+        {ASSET_QUANTITY_FIGURE_LABELS.TOTAL}
+      </Th>
       <Th>Actions</Th>
     </>
   ) : (
@@ -461,7 +491,7 @@ export const AssetsList = ({
             </>
           ) : isAvailabilityView && shouldShowAvailabilityView ? (
             <>
-              <AvailabilityCalendar
+              <LazyAvailabilityCalendar
                 resources={resources}
                 events={events}
                 resourceLabelContent={({ resource }) => {
@@ -511,6 +541,7 @@ export const AssetsList = ({
                           />
                           <CategoryBadge
                             category={resource.extendedProps?.category}
+                            linkToAssets
                           />
                           {displayCode ? (
                             <AssetCodeBadge {...displayCode} />
@@ -539,7 +570,7 @@ export const AssetsList = ({
               titleContent={titleContent}
               headerChildren={headerChildren}
               extraItemComponentProps={
-                modeIsSimple ? undefined : advancedExtraProps
+                modeIsSimple ? simpleExtraProps : advancedExtraProps
               }
             />
           )}
@@ -553,10 +584,17 @@ export const ListAssetContent = ({
   item,
   bulkActions,
   isUserPage,
+  extraProps,
 }: {
   item: AssetsFromViewItem;
   bulkActions?: ReactNode;
   isUserPage?: boolean;
+  /**
+   * `linkState`: history state for the title link, so the asset page can step
+   * through this list. `holderUserId`: the person whose Assets tab this is, so
+   * the Quantity cell shows the units they hold.
+   */
+  extraProps?: { linkState?: ListContextLinkState; holderUserId?: string };
 }) => {
   const { category, tags, custody: custodyArray } = item;
   // Render only the single primary-location badge in the list column —
@@ -620,7 +658,8 @@ export const ListAssetContent = ({
             <div className="min-w-[130px]">
               <span className="word-break mb-1 block ">
                 <Button
-                  to={`/assets/${item.id}`}
+                  to={LIST_DETAIL_PATH.asset(item.id)}
+                  state={extraProps?.linkState}
                   variant="link"
                   className="text-left font-medium text-gray-900 hover:text-gray-700"
                 >
@@ -651,12 +690,12 @@ export const ListAssetContent = ({
 
       {/* Category */}
       <Td>
-        <CategoryBadge category={category} />
+        <CategoryBadge category={category} linkToAssets />
       </Td>
 
       {/* Tags */}
       <Td className="text-left">
-        <ListItemTagsColumn tags={tags} />
+        <ListItemTagsColumn tags={tags} linkToAssets />
       </Td>
 
       {/* Custodian */}
@@ -736,8 +775,12 @@ export const ListAssetContent = ({
       <Td>
         {isQuantityTracked(item) && item.quantity != null ? (
           <span>
-            {item.quantity}
-            {item.unitOfMeasure ? ` ${item.unitOfMeasure}` : ""}
+            {resolveQuantityCellText({
+              quantity: item.quantity,
+              unitOfMeasure: item.unitOfMeasure,
+              custody: custodyArray,
+              holderUserId: extraProps?.holderUserId,
+            })}
           </span>
         ) : (
           <EmptyTableValue />

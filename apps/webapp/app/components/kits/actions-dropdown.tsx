@@ -127,7 +127,6 @@ function ConditionalActionsDropdown({ fullWidth }: { fullWidth?: boolean }) {
             "actions-dropdown hidden md:flex",
             fullWidth ? "w-full" : ""
           )}
-          onClick={() => setOpen(!open)}
           asChild
         >
           <Button
@@ -288,15 +287,23 @@ function ConditionalActionsDropdown({ fullWidth }: { fullWidth?: boolean }) {
                 </Button>
               </DropdownMenuItem>
 
-              <DropdownMenuItem
-                className="px-4 py-1 md:p-0"
-                onSelect={(e) => {
-                  e.preventDefault();
-                }}
-                disabled={kitIsCheckedOut || someAssetIsNotAvailable}
+              <When
+                truthy={userHasPermission({
+                  roles,
+                  entity: PermissionEntity.kit,
+                  action: PermissionAction.delete,
+                })}
               >
-                <DeleteKit kit={kit} />
-              </DropdownMenuItem>
+                <DropdownMenuItem
+                  className="px-4 py-1 md:p-0"
+                  onSelect={(e) => {
+                    e.preventDefault();
+                  }}
+                  disabled={kitIsCheckedOut || someAssetIsNotAvailable}
+                >
+                  <DeleteKit kit={kit} />
+                </DropdownMenuItem>
+              </When>
             </When>
 
             <When truthy={!assignsSelfOnly}>

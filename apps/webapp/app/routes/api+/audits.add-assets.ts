@@ -3,6 +3,9 @@ import { data } from "react-router";
 import { z } from "zod";
 
 import { resolveAssetIdsForBulkOperation } from "~/modules/asset/bulk-operations-helper.server";
+import { lastAuditDateAccessFor } from "~/modules/asset/last-audit-date-access.server";
+import { resolveBookableListScope } from "~/modules/asset/list-scope.server";
+import { custodySearchScopeFor } from "~/modules/asset/search-union.server";
 import { CurrentSearchParamsSchema } from "~/modules/asset/utils.server";
 import { getAssetIndexSettings } from "~/modules/asset-index-settings/service.server";
 import {
@@ -20,10 +23,14 @@ import {
   PermissionEntity,
 } from "~/utils/permissions/permission.data";
 import { requirePermission } from "~/utils/roles.server";
+import { MAX_LIST_ITEMS } from "~/utils/zod";
 
 const AddAssetsToAuditSchema = z.object({
   auditId: z.string().min(1, "Audit ID is required"),
-  assetIds: z.array(z.string()).min(1, "At least one asset must be selected"),
+  assetIds: z
+    .array(z.string())
+    .max(MAX_LIST_ITEMS)
+    .min(1, "At least one asset must be selected"),
 });
 
 export async function action({ request, context }: ActionFunctionArgs) {
@@ -32,13 +39,22 @@ export async function action({ request, context }: ActionFunctionArgs) {
   try {
     assertIsPost(request);
 
-    const { organizationId, canUseBarcodes, role, access } =
-      await requirePermission({
-        userId,
-        request,
-        entity: PermissionEntity.audit,
-        action: PermissionAction.update,
-      });
+    const {
+      organizationId,
+      canUseBarcodes,
+      role,
+      access,
+      currentOrganization,
+    } = await requirePermission({
+      userId,
+      request,
+      // Adding assets widens an audit's scope, which is setting the audit up,
+      // not running it: it needs the same grant as creating one. Base and
+      // Self-service hold `audit: update` so they can scan in their audits,
+      // and must never add assets to one.
+      entity: PermissionEntity.audit,
+      action: PermissionAction.create,
+    });
 
     const formData = await request.formData();
 
@@ -54,10 +70,9 @@ export async function action({ request, context }: ActionFunctionArgs) {
       }
     );
 
-    // `audit: update` authorizes updating audits in general, never THIS audit.
-    // Without this a member limited to assigned audits could widen the scope
-    // of any pending audit in the workspace, adding assets to one they were
-    // never assigned to. Callers who see every audit are unrestricted.
+    // `audit: create` authorizes setting up audits in general, never THIS
+    // audit. A caller limited to assigned audits may only add assets to an
+    // audit they are assigned to; callers who see every audit are unrestricted.
     await requireAuditAssignee({
       auditSessionId: auditId,
       organizationId,
@@ -94,9 +109,12 @@ export async function action({ request, context }: ActionFunctionArgs) {
         currentSearchParams,
         settings,
         timeZone,
-        // `audit: update` is held by BASE and SELF_SERVICE, and the resulting
-        // audit lists the assets it resolved — so a custodian filter here has
-        // to be narrowed to the caller's own custody.
+        custodySearchScope: custodySearchScopeFor({
+          canSeeAllCustody: access.custody.seeAll,
+          userId,
+        }),
+        // The audit lists every asset resolved here, so a custodian filter is
+        // narrowed to what the caller's custody reach allows.
         allowedTeamMemberIds: await scopeCustodianFilterIds({
           teamMemberIds: new URLSearchParams(currentSearchParams ?? "").getAll(
             "teamMember"
@@ -105,6 +123,11 @@ export async function action({ request, context }: ActionFunctionArgs) {
           userId,
           organizationId,
         }),
+        lastAuditDateAccess: lastAuditDateAccessFor(
+          access,
+          currentOrganization
+        ),
+        bookableScope: resolveBookableListScope({ access, userId }),
       });
     } else {
       assetIds = directAssetIds;

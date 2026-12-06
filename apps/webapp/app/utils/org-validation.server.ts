@@ -23,6 +23,8 @@
 import type {
   Asset,
   AssetModel,
+  AuditAsset,
+  AuditSession,
   Category,
   Kit,
   Location,
@@ -30,7 +32,7 @@ import type {
   TeamMember,
   User,
 } from "@prisma/client";
-import { TagUseFor } from "@prisma/client";
+import { Prisma, TagUseFor } from "@prisma/client";
 import type { ArchivedAssetsFix } from "@shelf/labels";
 import { archivedAssetsRefusal } from "@shelf/labels";
 import { db } from "~/database/db.server";
@@ -82,14 +84,22 @@ export type OrgValidationTxClient = {
   teamMember: {
     findFirst: (args: {
       where: { id: string; organizationId: string };
+      select: { id: true; userId: true };
+    }) => Promise<{ id: string; userId: string | null } | null>;
+    findMany: (args: {
+      where: { id: { in: string[] }; organizationId: string };
       select: { id: true };
-    }) => Promise<{ id: string } | null>;
+    }) => Promise<{ id: string }[]>;
   };
   category: {
     findFirst: (args: {
       where: { id: string; organizationId: string };
       select: { id: true };
     }) => Promise<{ id: string } | null>;
+    findMany: (args: {
+      where: { id: { in: string[] }; organizationId: string };
+      select: { id: true };
+    }) => Promise<{ id: string }[]>;
   };
   location: {
     findFirst: (args: {
@@ -140,6 +150,27 @@ export type OrgValidationTxClient = {
       select: { id: true };
     }) => Promise<{ id: string }[]>;
   };
+  auditSession: {
+    findFirst: (args: {
+      where: { id: string; organizationId: string };
+      select: { id: true };
+    }) => Promise<{ id: string } | null>;
+  };
+  auditAsset: {
+    findFirst: (args: {
+      where: {
+        id: string;
+        auditSessionId: string;
+        auditSession: { organizationId: string };
+      };
+      select: { id: true };
+    }) => Promise<{ id: string } | null>;
+  };
+  /** Row locks the guards take inside a transaction. */
+  $queryRaw: (
+    query: TemplateStringsArray | Prisma.Sql,
+    ...values: unknown[]
+  ) => Promise<unknown>;
 };
 
 /**
@@ -589,9 +620,15 @@ export async function assertTagsAssignableToAssets(
 /**
  * Asserts that a single team member belongs to `organizationId`.
  *
+ * Returns the row's `userId` so a caller that links a user through the team
+ * member (a booking custodian, for instance) reads it from the database rather
+ * than from request input, which could pair the member with another user.
+ *
  * @param params.teamMemberId - Team member ID sourced from request/form input
  * @param params.organizationId - The caller's (validated) organization ID
  * @param tx - Optional Prisma transaction client; defaults to the global `db`
+ * @returns The team member's id and its linked user id (`null` for a
+ *   non-registered member)
  * @throws {ShelfError} 400 if the team member is missing or in another org
  */
 export async function assertTeamMemberBelongsToOrg(
@@ -600,12 +637,12 @@ export async function assertTeamMemberBelongsToOrg(
     organizationId,
   }: { teamMemberId: TeamMember["id"]; organizationId: string },
   tx?: OrgValidationTxClient
-): Promise<void> {
+): Promise<Pick<TeamMember, "id" | "userId">> {
   const client = tx ?? db;
 
   const found = await client.teamMember.findFirst({
     where: { id: teamMemberId, organizationId },
-    select: { id: true },
+    select: { id: true, userId: true },
   });
 
   if (!found) {
@@ -617,6 +654,97 @@ export async function assertTeamMemberBelongsToOrg(
       status: 400,
       shouldBeCaptured: false,
       additionalData: { organizationId, teamMemberId },
+    });
+  }
+
+  return found;
+}
+
+/**
+ * Asserts that every category ID belongs to `organizationId`.
+ *
+ * Plural counterpart to the singular guard, for bulk paths that resolve many
+ * category IDs at once (e.g. the background asset import). Dedupes the input so
+ * duplicate IDs don't inflate the expected count. A no-op for an empty list.
+ *
+ * @param params.categoryIds - category IDs sourced from request/form input
+ * @param params.organizationId - The caller's (validated) organization ID
+ * @param tx - Optional Prisma transaction client; defaults to the global `db`
+ * @throws {ShelfError} 400 if any ID is missing or belongs to another org
+ */
+export async function assertCategoriesBelongToOrg(
+  {
+    categoryIds,
+    organizationId,
+  }: { categoryIds: Category["id"][]; organizationId: string },
+  tx?: OrgValidationTxClient
+): Promise<void> {
+  if (categoryIds.length === 0) return;
+
+  const client = tx ?? db;
+  const uniqueIds = [...new Set(categoryIds)];
+
+  const found = await client.category.findMany({
+    where: { id: { in: uniqueIds }, organizationId },
+    select: { id: true },
+  });
+
+  if (found.length !== uniqueIds.length) {
+    throw new ShelfError({
+      cause: null,
+      title: "Invalid categories",
+      message:
+        "Some of the selected categories do not exist in your workspace. Please reload and try again.",
+      label,
+      status: 400,
+      shouldBeCaptured: false,
+      additionalData: { organizationId },
+    });
+  }
+}
+
+/**
+ * Asserts that every team member ID belongs to `organizationId`.
+ *
+ * Plural counterpart to the singular guard, for bulk paths that resolve many
+ * team member IDs at once (e.g. the background asset import). Dedupes the input so
+ * duplicate IDs don't inflate the expected count. A no-op for an empty list.
+ * Soft-deleted team members (`deletedAt` set) count as missing, as in every
+ * other custody flow.
+ *
+ * @param params.teamMemberIds - team member IDs sourced from request/form input
+ * @param params.organizationId - The caller's (validated) organization ID
+ * @param tx - Optional Prisma transaction client; defaults to the global `db`
+ * @throws {ShelfError} 400 if any ID is missing, soft-deleted or belongs to
+ * another org
+ */
+export async function assertTeamMembersBelongToOrg(
+  {
+    teamMemberIds,
+    organizationId,
+  }: { teamMemberIds: TeamMember["id"][]; organizationId: string },
+  tx?: OrgValidationTxClient
+): Promise<void> {
+  if (teamMemberIds.length === 0) return;
+
+  const client = tx ?? db;
+  const uniqueIds = [...new Set(teamMemberIds)];
+
+  const found = await client.teamMember.findMany({
+    where: { id: { in: uniqueIds }, organizationId, deletedAt: null },
+    select: { id: true },
+  });
+
+  if (found.length !== uniqueIds.length) {
+    throw new ShelfError({
+      cause: null,
+      title: "Invalid custodians",
+      message:
+        "Some of the selected custodians do not exist in your workspace. Please reload and try again.",
+      label,
+      status: 400,
+      shouldBeCaptured: false,
+      additionalData: { organizationId },
     });
   }
 }
@@ -821,6 +949,209 @@ export async function assertUserBelongsToOrg(
       status: 400,
       shouldBeCaptured: false,
       additionalData: { organizationId, userId },
+    });
+  }
+}
+
+/** Narrows a raw `{ userId }` row returned by `$queryRaw`. */
+function isUserIdRow(row: unknown): row is { userId: string } {
+  return (
+    typeof row === "object" &&
+    row !== null &&
+    typeof (row as { userId?: unknown }).userId === "string"
+  );
+}
+
+/**
+ * Returns the users in `userIds` who are members of `organizationId`, in input
+ * order and without duplicates, in one query. For callers that keep the
+ * eligible members of a list instead of refusing it, such as an audit team
+ * carried over to a duplicate.
+ *
+ * Inside a transaction it reads those membership rows with `FOR SHARE`, which
+ * holds them until the transaction ends. Removing a member locks the same row `FOR UPDATE`
+ * (`lockMembership`), so the two queue instead of crossing: whatever the
+ * caller writes for a member who is being removed is either refused here or
+ * committed before the removal runs, where its cleanup sees it.
+ *
+ * @param params.userIds - User IDs to check; an empty list returns [] without
+ *   a query
+ * @param params.organizationId - The caller's (validated) organization ID
+ * @param tx - Optional Prisma transaction client; defaults to the global `db`
+ * @returns The members among `userIds`
+ */
+export async function filterUsersInOrg(
+  {
+    userIds,
+    organizationId,
+  }: { userIds: User["id"][]; organizationId: string },
+  tx?: OrgValidationTxClient
+): Promise<User["id"][]> {
+  const uniqueIds = Array.from(new Set(userIds));
+  if (uniqueIds.length === 0) {
+    return [];
+  }
+
+  let memberIds: Set<string>;
+  if (tx) {
+    // The locking statement is also the read: a second query would take a new
+    // snapshot and could see a membership committed after these locks, which
+    // nothing then holds. Sorted so two callers locking overlapping sets take
+    // the rows in the same order.
+    const locked = await tx.$queryRaw`
+      SELECT "userId" FROM "UserOrganization"
+      WHERE "organizationId" = ${organizationId}
+        AND "userId" IN (${Prisma.join([...uniqueIds].sort())})
+      ORDER BY "userId"
+      FOR SHARE
+    `;
+    memberIds = new Set(
+      (Array.isArray(locked) ? locked : []).flatMap((row: unknown) =>
+        isUserIdRow(row) ? [row.userId] : []
+      )
+    );
+  } else {
+    const members = await db.userOrganization.findMany({
+      where: { organizationId, userId: { in: uniqueIds } },
+      select: { userId: true },
+    });
+    memberIds = new Set(members.map((member) => member.userId));
+  }
+
+  return uniqueIds.filter((id) => memberIds.has(id));
+}
+
+/**
+ * Asserts that every user in `userIds` is a member of `organizationId`, in one
+ * query. The plural of `assertUserBelongsToOrg`, for forms that pick several
+ * people at once (an audit's assignees). Inside a transaction it share-locks
+ * the membership rows, as {@link filterUsersInOrg} describes.
+ *
+ * @param params.userIds - User IDs sourced from request/form input; duplicates
+ *   are ignored and an empty list passes without a query
+ * @param params.organizationId - The caller's (validated) organization ID
+ * @param tx - Optional Prisma transaction client; defaults to the global `db`
+ * @throws {ShelfError} 400 if any user is not a member of the organization
+ */
+export async function assertUsersBelongToOrg(
+  {
+    userIds,
+    organizationId,
+  }: { userIds: User["id"][]; organizationId: string },
+  tx?: OrgValidationTxClient
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(userIds));
+  const memberIds = new Set(
+    await filterUsersInOrg({ userIds: uniqueIds, organizationId }, tx)
+  );
+
+  if (memberIds.size !== uniqueIds.length) {
+    throw new ShelfError({
+      cause: null,
+      title: "Invalid user",
+      message:
+        "One or more selected users are no longer members of this workspace. Please reload and try again.",
+      label,
+      status: 400,
+      shouldBeCaptured: false,
+      additionalData: {
+        organizationId,
+        unknownUserIds: uniqueIds.filter((id) => !memberIds.has(id)),
+      },
+    });
+  }
+}
+
+/**
+ * Asserts that an audit asset belongs to the given audit, in `organizationId`.
+ *
+ * An `AuditAsset` id is a reference into ONE audit. The database ties an
+ * audit photo or note to an audit asset by id alone, so a request that names
+ * audit A in its URL and an audit asset of audit B (or of another workspace's
+ * audit) would file its evidence under B's asset, where B's viewers see it.
+ * Check it before writing anything that carries the id.
+ *
+ * @param params.auditAssetId - AuditAsset ID sourced from request/form input
+ * @param params.auditSessionId - The audit the caller was authorized for
+ * @param params.organizationId - The caller's (validated) organization ID
+ * @param tx - Optional Prisma transaction client; defaults to the global `db`
+ * @throws {ShelfError} 400 if the audit asset is missing, in another audit or
+ *   in another organization
+ */
+export async function assertAuditAssetBelongsToAudit(
+  {
+    auditAssetId,
+    auditSessionId,
+    organizationId,
+  }: {
+    auditAssetId: AuditAsset["id"];
+    auditSessionId: AuditSession["id"];
+    organizationId: string;
+  },
+  tx?: OrgValidationTxClient
+): Promise<void> {
+  const client = tx ?? db;
+
+  const found = await client.auditAsset.findFirst({
+    where: {
+      id: auditAssetId,
+      auditSessionId,
+      auditSession: { organizationId },
+    },
+    select: { id: true },
+  });
+
+  if (!found) {
+    throw new ShelfError({
+      cause: null,
+      title: "Invalid audit asset",
+      message:
+        "The selected asset could not be found in this audit. Please reload and try again.",
+      label,
+      status: 400,
+      shouldBeCaptured: false,
+      additionalData: { organizationId, auditSessionId, auditAssetId },
+    });
+  }
+}
+
+/**
+ * Asserts that an audit belongs to `organizationId`.
+ *
+ * An audit id usually arrives in the URL. Checking that the caller may act on
+ * audits is not proof that THIS audit is theirs: a caller who sees every audit
+ * skips the assignment lookup, and nothing else ties the id to the workspace
+ * before a write that carries it.
+ *
+ * @param params.auditSessionId - Audit ID sourced from the URL or request
+ * @param params.organizationId - The caller's (validated) organization ID
+ * @param tx - Optional Prisma transaction client; defaults to the global `db`
+ * @throws {ShelfError} 400 if the audit is missing or in another organization
+ */
+export async function assertAuditSessionBelongsToOrg(
+  {
+    auditSessionId,
+    organizationId,
+  }: { auditSessionId: AuditSession["id"]; organizationId: string },
+  tx?: OrgValidationTxClient
+): Promise<void> {
+  const client = tx ?? db;
+
+  const found = await client.auditSession.findFirst({
+    where: { id: auditSessionId, organizationId },
+    select: { id: true },
+  });
+
+  if (!found) {
+    throw new ShelfError({
+      cause: null,
+      title: "Invalid audit",
+      message:
+        "This audit could not be found in your workspace. Please reload and try again.",
+      label,
+      status: 400,
+      shouldBeCaptured: false,
+      additionalData: { organizationId, auditSessionId },
     });
   }
 }

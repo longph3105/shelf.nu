@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import type { Asset, Barcode, Qr } from "@prisma/client";
 import { AssetType, ConsumptionType } from "@prisma/client";
 import {
@@ -8,6 +8,7 @@ import {
   PopoverContent,
 } from "@radix-ui/react-popover";
 import {
+  ASSET_QUANTITY_FIGURE_LABELS,
   ASSET_TYPE_LABELS,
   CONSUMPTION_TYPE_DESCRIPTIONS,
   CONSUMPTION_TYPE_LABELS,
@@ -27,6 +28,9 @@ import { updateDynamicTitleAtom } from "~/atoms/dynamic-title-atom";
 import { fileErrorAtom, assetImageValidateFileAtom } from "~/atoms/file";
 import { useAutoFocus } from "~/hooks/use-auto-focus";
 import { useCurrentOrganization } from "~/hooks/use-current-organization";
+import { useDiscardRemount } from "~/hooks/use-discard-remount";
+import { useInlineCreatePermissions } from "~/hooks/use-inline-create-permissions";
+import { useTrackedFormRef } from "~/hooks/use-unsaved-changes";
 import { getPrimaryKit, isQuantityTracked } from "~/modules/asset/utils";
 import type {
   AssetEditLoaderData,
@@ -38,13 +42,18 @@ import {
 } from "~/utils/asset-description";
 import { resolveCancelTo } from "~/utils/cancel-destination";
 import { ASSET_DESCRIPTION_MAX_LENGTH } from "~/utils/constants";
-import type { CustomFieldZodSchema } from "~/utils/custom-fields";
-import { mergedSchema } from "~/utils/custom-fields";
+import {
+  mergedSchema,
+  storedCustomFieldTexts,
+  toCustomFieldZodSchema,
+} from "~/utils/custom-fields";
 import { isFormProcessing } from "~/utils/form";
 import { getValidationErrors } from "~/utils/http";
 import type { DataOrErrorResponse } from "~/utils/http.server";
 import { useBarcodePermissions } from "~/utils/permissions/use-barcode-permissions";
+import { scrollToFirstErrorOnNextFrame } from "~/utils/scroll-to-error";
 import { tw } from "~/utils/tw";
+import { invalidTypeError } from "~/utils/zod";
 import {
   optionalNumberFromString,
   requiredNumberFromString,
@@ -56,6 +65,15 @@ import {
   type BulkCreateSuccess,
 } from "./bulk-create-success-modal";
 import AssetCustomFields from "./custom-fields-inputs";
+import type { ModelPrefill } from "./model-default-prefill";
+import {
+  EMPTY_MODEL_PREFILL,
+  VALUATION_PREFILL_KEY,
+  planModelPrefill,
+  prefillVersion,
+} from "./model-default-prefill";
+import type { FormAssetModel } from "./picked-asset-model";
+import { findFormModel, resolveModelPick } from "./picked-asset-model";
 import { PreferredBarcodeFormRow } from "./preferred-barcode-form-row";
 import { UnlockBarcodesBanner } from "../barcode/unlock-barcodes-banner";
 import { Form } from "../custom-form";
@@ -68,6 +86,7 @@ import {
 } from "../forms/image-file-field";
 import Input from "../forms/input";
 import { RefererRedirectInput } from "../forms/referer-redirect-input";
+import { UnsavedChangesGuard } from "../forms/unsaved-changes-bar";
 import ImageWithPreview from "../image-with-preview/image-with-preview";
 import InlineEntityCreationDialog from "../inline-entity-creation-dialog/inline-entity-creation-dialog";
 import { Button } from "../shared/button";
@@ -150,7 +169,7 @@ export const NewAssetFormSchema = z.object({
     .transform((val) => (val === "" || val === undefined ? undefined : +val))
     .pipe(
       z
-        .number({ invalid_type_error: "Quantity must be a number" })
+        .number(invalidTypeError("Quantity must be a number"))
         .int("Quantity must be a whole number")
         .positive("Quantity is required and must be at least 1")
         .optional()
@@ -165,14 +184,14 @@ export const NewAssetFormSchema = z.object({
     fieldName: "Min quantity",
   }).pipe(
     z
-      .number({ invalid_type_error: "Min quantity must be a number" })
+      .number(invalidTypeError("Min quantity must be a number"))
       .int("Min quantity must be a whole number")
       .nonnegative("Min quantity cannot be negative")
       .nullable()
   ),
   consumptionType: z
     .nativeEnum(ConsumptionType, {
-      errorMap: () => ({ message: "Please select a consumption type" }),
+      error: "Please select a consumption type",
     })
     .optional(),
   unitOfMeasure: z
@@ -183,6 +202,20 @@ export const NewAssetFormSchema = z.object({
       "Unit of measure may not contain Markdoc syntax (`{%` / `%}`)"
     ),
 });
+
+/**
+ * Whether a `bulk` query param or form field asks for bulk create from a
+ * model. The page link sends `1`; `true` is accepted too. The new-asset
+ * loader, its action and the page all decide through this one function, so
+ * the bulk gate (`matrixOnly: true`) and the bulk schema can never disagree
+ * about what counts as bulk.
+ *
+ * @param value - The raw `bulk` value, `null` when absent
+ * @returns `true` for `"1"` or `"true"`
+ */
+export function isBulkCreate(value: FormDataEntryValue | null): boolean {
+  return value === "1" || value === "true";
+}
 
 /**
  * Bulk-create variant of `NewAssetFormSchema`. Extends the base shape
@@ -208,12 +241,28 @@ export const NewAssetBulkFormSchema = NewAssetFormSchema.extend({
     .transform((val) => val.trim()),
   count: requiredNumberFromString({ fieldName: "Count" }).pipe(
     z
-      .number({ invalid_type_error: "Count must be a number" })
+      .number(invalidTypeError("Count must be a number"))
       .int("Count must be a whole number")
       .min(2, "Count must be at least 2")
       .max(100, "Count must be at most 100")
   ),
 });
+
+/**
+ * Starting value of the Value input for a stored valuation.
+ *
+ * Zero is a real valuation and must show as 0. Only a missing valuation
+ * leaves the field blank, because the form schema reads a blank field as
+ * "no value" and saving it would clear the stored 0.
+ *
+ * @param valuation - The asset's stored valuation, if any.
+ * @returns The number to show, or `""` for no valuation.
+ */
+export function valuationInputDefault(
+  valuation: Asset["valuation"] | undefined
+): number | "" {
+  return valuation ?? "";
+}
 
 /** Pass props of the values to be used as default for the form fields */
 
@@ -249,6 +298,14 @@ type Props = Partial<
    */
   locationId?: string | null;
   /**
+   * Number of manual placements (placement rows not driven by a kit)
+   * the asset currently has, loaded by the edit route. When a
+   * quantity-tracked asset has more than one, the Location picker is
+   * disabled: a single-location save would collapse every placement
+   * into one.
+   */
+  manualPlacementCount?: number;
+  /**
    * When `true`, the form renders in bulk-create mode:
    * - The Title field is replaced with Name template + Count + Start at
    *   inputs (and the rendered first preview is also submitted as `title`
@@ -265,8 +322,28 @@ type Props = Partial<
   bulkMode?: boolean;
 };
 
+/**
+ * Create and edit form for assets, with the unsaved-changes bar.
+ *
+ * Discard remounts the inner form (see `useDiscardRemount`), which resets
+ * every widget that keeps its value in React state.
+ *
+ * @param props - Current values when editing; omit them to create an asset
+ */
+export function AssetForm(props: Props) {
+  const { key, discard, discarded } = useDiscardRemount();
+  return (
+    <AssetFormInner
+      key={key}
+      {...props}
+      onDiscard={discard}
+      autoFocusName={!discarded}
+    />
+  );
+}
+
 // react-doctor:no-giant-component — deferred for follow-up refactor
-export const AssetForm = ({
+const AssetFormInner = ({
   id,
   sequentialId,
   title,
@@ -276,6 +353,7 @@ export const AssetForm = ({
   categoryId,
   assetModelId,
   locationId,
+  manualPlacementCount,
   description,
   valuation,
   type: assetType,
@@ -289,7 +367,14 @@ export const AssetForm = ({
   preferredBarcodeId,
   referer,
   bulkMode = false,
-}: Props) => {
+  onDiscard,
+  autoFocusName,
+}: Props & {
+  /** Resets the form to the loaded values (remounts it). */
+  onDiscard: () => void;
+  /** Focus the Name field on mount; false after a Discard. */
+  autoFocusName: boolean;
+}) => {
   const navigation = useNavigation();
   const { canUseBarcodes } = useBarcodePermissions();
   // Workspace's current code-display preference — used by PreferredBarcodeSelector
@@ -297,6 +382,11 @@ export const AssetForm = ({
   // about silent fallback when this asset can't satisfy the workspace preference).
   const currentOrganization = useCurrentOrganization();
   const barcodesInputRef = useRef<BarcodesInputRef>(null);
+
+  // Id of the hidden node that carries the location restriction reason to
+  // assistive tech: the hover card renders it, and the location picker
+  // points at it with `aria-describedby` (see the Location row below).
+  const locationDisabledReasonId = useId();
 
   // Live mirror of BarcodesInput state — feeds PreferredBarcodeSelector so
   // removing a barcode in the section above immediately removes the matching
@@ -308,17 +398,16 @@ export const AssetForm = ({
     { id?: string; type: Barcode["type"]; value: string }[]
   >(barcodes ?? []);
 
-  const customFields = useLoaderData<typeof loader>().customFields.map(
-    (cf) =>
-      cf.active && {
-        id: cf.id,
-        name: cf.name,
-        helpText: cf?.helpText || "",
-        required: cf.required,
-        type: cf.type.toLowerCase() as "text" | "number" | "date" | "boolean",
-        options: cf.options,
-      }
-  ) as CustomFieldZodSchema[];
+  const loaderData = useLoaderData<typeof loader>();
+  const customFields = loaderData.customFields
+    .filter((cf) => cf.active)
+    .map(toCustomFieldZodSchema);
+  // When editing, what the asset stores now: a Link field accepts its stored
+  // value unchanged, as the edit action does.
+  const storedValues = useMemo(
+    () => storedCustomFieldTexts(loaderData.asset?.customFields ?? []),
+    [loaderData.asset?.customFields]
+  );
 
   // Bulk mode tightens a few fields (assetModelId, nameTemplate,
   // count). Same `mergedSchema` pipeline either way — both base
@@ -333,16 +422,24 @@ export const AssetForm = ({
           ? NewAssetBulkFormSchema
           : NewAssetFormSchema) as typeof NewAssetFormSchema,
         customFields,
+        storedValues,
       }),
-    [bulkMode, customFields]
+    [bulkMode, customFields, storedValues]
   );
 
   const zo = useZorm("NewAssetFormScreen", FormSchema);
+  /** "Create new" shortcuts show only to members who may create that entity. */
+  const canCreateInline = useInlineCreatePermissions();
   const disabled = isFormProcessing(navigation.state);
+
+  /** The form element, shared by Zorm and the unsaved-changes tracking. */
+  const { formRef, setFormRef } = useTrackedFormRef(zo.ref);
 
   // Focus the asset Title field on mount so create/edit pages start
   // ready for typing instead of relying on the removed autoFocus prop.
-  const titleInputRef = useAutoFocus<HTMLInputElement>();
+  const titleInputRef = useAutoFocus<HTMLInputElement>({
+    when: autoFocusName,
+  });
 
   // Extract custom field errors into a plain object to pass to AssetCustomFields
   // This avoids passing the complex zo object which causes React 19 issues
@@ -407,6 +504,12 @@ export const AssetForm = ({
     bulkMode ? AssetType.INDIVIDUAL : assetType ?? AssetType.INDIVIDUAL
   );
   const isQtyTracked = isQuantityTracked(selectedAssetType);
+
+  /** A quantity-tracked asset placed at more than one location cannot
+   * take a single Location here: saving would collapse every placement
+   * into one. The picker is disabled below, with a pointer to the
+   * Manage placements dialog. */
+  const isMultiPlacedPool = isQtyTracked && (manualPlacementCount ?? 0) > 1;
 
   // ── Bulk-mode controlled state ─────────────────────────────────────
   // Three related inputs grouped into one useState object so they
@@ -517,19 +620,31 @@ export const AssetForm = ({
 
   /** Asset models from the loader, used to look up defaults on selection. */
   const assetModelsData = useLoaderData<{
-    assetModels?: Array<{
-      id: string;
-      name?: string;
-      defaultCategoryId?: string | null;
-      image?: string | null;
-      thumbnailImage?: string | null;
-    }>;
+    assetModels?: FormAssetModel[];
   }>()?.assetModels;
 
+  /**
+   * Rows of models picked from search results outside the loader's page. The
+   * picker hands over the row (with its defaults) at the moment of the pick.
+   */
+  const [pickedModels, setPickedModels] = useState<
+    Record<string, FormAssetModel>
+  >({});
+
+  /**
+   * Valuation and custom field values the picked model filled into empty
+   * inputs. Without it a required custom field the model covers would block
+   * the save on the client before the server fill could run.
+   */
+  const [modelPrefill, setModelPrefill] =
+    useState<ModelPrefill>(EMPTY_MODEL_PREFILL);
+
   /** The chosen model's row, used for the inherited-image preview + copy. */
-  const selectedAssetModel = selectedAssetModelId
-    ? assetModelsData?.find((m) => m.id === selectedAssetModelId)
-    : undefined;
+  const selectedAssetModel = findFormModel(
+    selectedAssetModelId,
+    assetModelsData,
+    pickedModels
+  );
 
   /**
    * Intent to drop this asset's own image so it falls back down the cascade —
@@ -579,12 +694,18 @@ export const AssetForm = ({
     : null;
 
   /**
-   * When a model is selected, apply its default category by updating
-   * the search params. When cleared, remove the category param.
-   * This triggers a revalidation so the Category DynamicSelect
-   * picks up the new default.
+   * When a model is selected and the asset has no category yet, show the
+   * model's default category by updating the search params, which
+   * revalidates so the Category selector and the category's custom fields
+   * follow. A category the asset already has, or one the user picked, is
+   * never replaced. Clearing the model takes back only the category it put
+   * there. The server fills every empty field the same way on save (see
+   * `fillAssetFormDataFromModel`).
    */
-  const handleAssetModelChange = (modelId: string | undefined) => {
+  const handleAssetModelChange = (
+    modelId: string | undefined,
+    picked?: FormAssetModel
+  ) => {
     // Mirror the DynamicSelect's current selection so the row's error
     // display can suppress the Zorm "required" message once the user
     // picks something. Zorm only re-validates on submit by default,
@@ -594,15 +715,64 @@ export const AssetForm = ({
     setHasPickedAssetModel(Boolean(modelId));
     setSelectedAssetModelId(modelId);
     const params = new URLSearchParams(location.search);
-
-    if (!modelId) {
-      // Model was cleared — remove the category param
+    const pick = resolveModelPick({
+      pickedId: modelId,
+      pickedRow: picked,
+      previousId: selectedAssetModelId,
+      loaded: assetModelsData,
+      pickedModels,
+    });
+    const { previousModel, model } = pick;
+    if (pick.pickedModels !== pickedModels) {
+      setPickedModels(pick.pickedModels);
+    }
+    if (
+      previousModel?.defaultCategoryId &&
+      params.get("category") === previousModel.defaultCategoryId
+    ) {
       params.delete("category");
-    } else if (assetModelsData) {
-      const model = assetModelsData.find((m) => m.id === modelId);
-      if (model?.defaultCategoryId) {
-        params.set("category", model.defaultCategoryId);
-      }
+    }
+
+    // Fill the empty valuation and custom field inputs with the model's
+    // defaults, and take back the untouched ones the previous model filled.
+    const form = formRef.current;
+    const formData = form ? new FormData(form) : null;
+    const savedKeys = new Set<string>(
+      (asset?.customFields ?? []).map((cfv) => cfv.customFieldId)
+    );
+    if (valuation !== null && valuation !== undefined) {
+      savedKeys.add(VALUATION_PREFILL_KEY);
+    }
+    setModelPrefill(
+      planModelPrefill({
+        previous: modelPrefill,
+        model,
+        readCurrent: (key) => {
+          const entry = formData?.get(
+            key === VALUATION_PREFILL_KEY ? key : `cf-${key}`
+          );
+          return typeof entry === "string" ? entry : null;
+        },
+        savedKeys,
+      })
+    );
+
+    // The Category select keeps its pick in a hidden input, not in the URL.
+    // A value the previous model put there does not count as the user's pick.
+    const categoryInput = formRef.current?.elements.namedItem("category");
+    const pickedCategory =
+      categoryInput instanceof HTMLInputElement ? categoryInput.value : "";
+    const userPickedCategory =
+      pickedCategory !== "" &&
+      pickedCategory !== previousModel?.defaultCategoryId;
+    // On the edit form `categoryId` is the asset's saved category, which is
+    // never replaced. On the create form it only mirrors the URL, which the
+    // lines above already account for.
+    const savedCategory = id ? categoryId : null;
+    const formHasCategory =
+      userPickedCategory || Boolean(params.get("category") ?? savedCategory);
+    if (model?.defaultCategoryId && !formHasCategory) {
+      params.set("category", model.defaultCategoryId);
     }
 
     void navigate(`${location.pathname}?${params.toString()}`, {
@@ -656,8 +826,16 @@ export const AssetForm = ({
         success={actionData?.bulkSuccess}
         sampleTitles={bulkPreviewTitles}
       />
+      {/* Bulk create has its own success modal flow, so it is not tracked. */}
+      {bulkMode ? null : (
+        <UnsavedChangesGuard
+          formRef={formRef}
+          actionData={actionData}
+          onDiscard={onDiscard}
+        />
+      )}
       <Form
-        ref={zo.ref}
+        ref={setFormRef}
         method="post"
         action="."
         className="flex w-full flex-col gap-2"
@@ -676,18 +854,25 @@ export const AssetForm = ({
               setConsumptionTypeError("Please select a consumption type");
               e.preventDefault();
               e.stopPropagation();
-              return false;
             } else {
               setConsumptionTypeError(undefined);
             }
           }
 
           // If there are barcode errors, prevent submission
-          // Zorm will handle its own validation and prevent submission if needed
           if (hasBarcodeErrors) {
             e.preventDefault();
             e.stopPropagation();
-            return false;
+          }
+
+          // A Save can be rejected by Zorm (its submit listener runs before
+          // this handler and cancels the event), by the consumption type
+          // check, or by the barcode check. Every one of them leaves the
+          // event cancelled, so this single check brings the first message
+          // into view. Without it, a Save pressed far above the failing field
+          // looks like it did nothing.
+          if (e.defaultPrevented) {
+            scrollToFirstErrorOnNextFrame(e.currentTarget);
           }
         }}
       >
@@ -879,14 +1064,14 @@ export const AssetForm = ({
         <When truthy={isQtyTracked}>
           <div className="flex flex-col gap-2">
             <FormRow
-              rowLabel="Quantity"
+              rowLabel={ASSET_QUANTITY_FIGURE_LABELS.TOTAL}
               className="border-b-0 pb-[10px]"
               subHeading="Total number of items in this pool."
               required={true}
             >
               <Input
                 type="number"
-                label="Quantity"
+                label={ASSET_QUANTITY_FIGURE_LABELS.TOTAL}
                 hideLabel
                 name="quantity"
                 disabled={disabled}
@@ -1186,14 +1371,16 @@ export const AssetForm = ({
             <p>
               Make it unique. Each asset can have 1 category. It will show on
               your index.{" "}
-              <Button
-                to="/categories/new"
-                variant="link-gray"
-                className="text-gray-600 underline"
-                target="_blank"
-              >
-                Create categories
-              </Button>
+              {canCreateInline.category ? (
+                <Button
+                  to="/categories/new"
+                  variant="link-gray"
+                  className="text-gray-600 underline"
+                  target="_blank"
+                >
+                  Create categories
+                </Button>
+              ) : null}
             </p>
           }
           className="border-b-0 pb-[10px]"
@@ -1241,14 +1428,16 @@ export const AssetForm = ({
           subHeading={
             <p>
               Tags can help you organise your database. They can be combined.{" "}
-              <Button
-                to="/tags/new"
-                className="text-gray-600 underline"
-                target="_blank"
-                variant="link-gray"
-              >
-                Create tags
-              </Button>
+              {canCreateInline.tag ? (
+                <Button
+                  to="/tags/new"
+                  className="text-gray-600 underline"
+                  target="_blank"
+                  variant="link-gray"
+                >
+                  Create tags
+                </Button>
+              ) : null}
             </p>
           }
           className="border-b-0 py-[10px]"
@@ -1267,14 +1456,16 @@ export const AssetForm = ({
             <p>
               A location is a place where an item is supposed to be located.
               This is different than the last scanned location{" "}
-              <Button
-                to="/locations/new"
-                className="text-gray-600 underline"
-                target="_blank"
-                variant="link-gray"
-              >
-                Create locations
-              </Button>
+              {canCreateInline.location ? (
+                <Button
+                  to="/locations/new"
+                  className="text-gray-600 underline"
+                  target="_blank"
+                  variant="link-gray"
+                >
+                  Create locations
+                </Button>
+              ) : null}
             </p>
           }
           className="border-b-0 py-[10px]"
@@ -1284,19 +1475,30 @@ export const AssetForm = ({
             name="currentLocationId"
             value={locationId || ""}
           />
-          {isKitAsset ? (
+          {isKitAsset || isMultiPlacedPool ? (
             <DisabledReasonHoverCard
+              descriptionId={locationDisabledReasonId}
               triggerClassName="disabled w-full cursor-not-allowed"
               reason={
-                <>
-                  This asset's location is managed by its parent kit{" "}
-                  <strong>"{kitMembership?.name}"</strong>. Update the kit's
-                  location instead.
-                </>
+                isKitAsset ? (
+                  <>
+                    This asset's location is managed by its parent kit{" "}
+                    <strong>"{kitMembership?.name}"</strong>. Update the kit's
+                    location instead.
+                  </>
+                ) : (
+                  <>
+                    This asset is placed at multiple locations, so its location
+                    cannot be changed here. Use the{" "}
+                    <strong>Manage placements</strong> dialog on the asset page
+                    to move units between locations.
+                  </>
+                )
               }
             >
               <DynamicSelect
-                disabled={locationDisabled}
+                disabled={locationDisabled || isMultiPlacedPool}
+                descriptionId={locationDisabledReasonId}
                 selectionMode="set"
                 fieldName="newLocationId"
                 triggerWrapperClassName="flex flex-col !gap-0 justify-start items-start [&_.inner-label]:w-full [&_.inner-label]:text-left "
@@ -1371,6 +1573,8 @@ export const AssetForm = ({
         >
           <div className="relative w-full">
             <Input
+              // Remounts when a picked model changes the pre-filled value.
+              key={prefillVersion(modelPrefill, VALUATION_PREFILL_KEY)}
               type="number"
               label="Value"
               inputClassName="pl-[70px] valuation-input"
@@ -1380,7 +1584,10 @@ export const AssetForm = ({
               step="any"
               min={0}
               className="w-full"
-              defaultValue={valuation || ""}
+              defaultValue={
+                modelPrefill.values[VALUATION_PREFILL_KEY] ??
+                valuationInputDefault(valuation)
+              }
             />
             <span className="absolute bottom-0 border-r px-3 py-2.5 text-[16px] text-gray-600 lg:bottom-[11px]">
               {currency}
@@ -1437,6 +1644,7 @@ export const AssetForm = ({
         <AssetCustomFields
           currency={currency}
           fieldErrors={customFieldErrors}
+          modelPrefill={modelPrefill}
         />
 
         <FormRow className="border-y-0 pb-0 pt-5" rowLabel="">

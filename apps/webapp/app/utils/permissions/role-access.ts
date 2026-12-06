@@ -12,6 +12,7 @@
 export {
   BOOKING_STATUS_NAMES,
   INVITABLE_ROLES,
+  ROLE_DESCRIPTIONS,
   ROLE_LABELS,
   ROLE_PLURAL_LABELS,
   ROLE_POLICIES,
@@ -24,6 +25,7 @@ export {
   isOrganizationRole,
   isWorkspaceOwner,
   labelToRole,
+  NO_WORKSPACE_GRANTS,
   resolveRole,
   resolveRoleAccess,
   rolesWhere,
@@ -37,4 +39,5 @@ export type {
   RoleAccess,
   RolePolicy,
   WorkspaceAccessSettings,
+  WorkspaceGrantSettings,
 } from "@shelf/permissions";

@@ -7,6 +7,7 @@ import {
 } from "@prisma/client";
 import { onTestFinished } from "vitest";
 import type { Mock } from "vitest";
+import { URL_SHAPED_VALUE, expectValueOnlyInTag } from "@helpers/note-tags";
 import { CheckoutIntentEnum } from "~/components/booking/checkout-dialog";
 
 import { db } from "~/database/db.server";
@@ -20,7 +21,9 @@ import {
   createSystemBookingNotes,
 } from "~/modules/booking-note/service.server";
 import * as quantityLock from "~/modules/consumption-log/quantity-lock.server";
+import { createNotes } from "~/modules/note/service.server";
 import { ShelfError } from "~/utils/error";
+import { hasPermission } from "~/utils/permissions/permission.validator.server";
 import {
   buildOverriddenReservationNotes,
   computeBookingAssetRemainingToCheckOut,
@@ -87,8 +90,17 @@ vitest.mock("~/database/db.server", () => {
       // `SELECT … FOR UPDATE`, which the model-shaped mocks below cannot
       // express. ONGOING is the one status that satisfies both the open and
       // the in-flight assertion, so a single default serves every path this
-      // suite exercises. String literal — this factory is hoisted.
+      // suite exercises. String literal: this factory is hoisted.
       $queryRaw: vitest.fn().mockResolvedValue([{ status: "ONGOING" }]),
+      // why: the first-scan approval gate reads the org's
+      // approval switches through the tx. Default off: the approval
+      // feature's own tests cover the pending branch.
+      bookingSettings: {
+        findUnique: vitest.fn().mockResolvedValue({
+          requireApprovalForBase: false,
+          requireApprovalForSelfService: false,
+        }),
+      },
       booking: {
         findUniqueOrThrow: vitest.fn().mockResolvedValue({}),
         // why: computeBookingAssetRemainingToCheckOut's legacy-ONGOING
@@ -173,7 +185,7 @@ vitest.mock("~/database/db.server", () => {
       },
       bookingAsset: {
         findMany: vitest.fn().mockResolvedValue([{ quantity: 1 }]),
-        // why: `computeBookingAssetSliceRemaining` reads a single slice's
+        // why: `computeBookingCheckinRemaining` reads a single slice's
         // quantity via `findUnique({ where: { id: bookingAssetId } })`. The
         // default 1-unit slice keeps the legacy INDIVIDUAL slice cap healthy;
         // qty tests override.
@@ -214,7 +226,7 @@ vitest.mock("~/database/db.server", () => {
           .fn()
           .mockImplementation(() => Promise.resolve(_pbcSessions)),
       },
-      // why: `computeBookingAssetSliceRemaining` (called per qty-tracked
+      // why: `computeBookingCheckinRemaining` (called per qty-tracked
       // slice by `partialCheckoutBooking`) runs `tx.consumptionLog.aggregate`
       // to subtract already-logged check-in units from the slice cap.
       // Default to zero so the slice cap = full booked quantity and tests
@@ -331,6 +343,12 @@ vitest.mock("~/modules/user/service.server", () => ({
     lastName: "User",
     displayName: "Test User",
   }),
+}));
+
+// why: permission reads stay out of these cases; a pending request is refused
+// for everyone, approvers included. Default: may not.
+vitest.mock("~/utils/permissions/permission.validator.server", () => ({
+  hasPermission: vitest.fn().mockResolvedValue(false),
 }));
 
 // why: testing the service without writing real asset notes.
@@ -496,6 +514,24 @@ describe("partialCheckoutBooking", () => {
     pbcHooks.__resetPbcState?.();
     pbcHooks.__installStatefulPbcMocks?.(db);
 
+    // why: the first-scan gate reads the approval switch, the locked status
+    // and the fresh row through `tx`; the approval tests override all three
+    // persistently, so put the defaults back (switch off, lock ONGOING).
+    (
+      db.bookingSettings.findUnique as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      requireApprovalForBase: false,
+      requireApprovalForSelfService: false,
+    });
+    (db.$queryRaw as ReturnType<typeof vitest.fn>).mockResolvedValue([
+      { status: BookingStatus.ONGOING },
+    ]);
+    (db.booking.findUnique as ReturnType<typeof vitest.fn>).mockResolvedValue({
+      status: BookingStatus.RESERVED,
+    });
+    // An approver test grants `approve`; take it back even when it failed.
+    vitest.mocked(hasPermission).mockResolvedValue(false);
+
     // why: clearAllMocks resets call history but not mockResolvedValue overrides
     // set by a prior test. Restore the default "echo requested ids, no conflicts"
     // implementation so each test starts from a clean happy-path baseline.
@@ -595,8 +631,110 @@ describe("partialCheckoutBooking", () => {
     });
   });
 
+  it("refuses the first partial scan of a pending-approval reservation", async () => {
+    expect.assertions(2);
+
+    // The row lock still reads the booking RESERVED: this is its first scan.
+    (db.$queryRaw as ReturnType<typeof vitest.fn>).mockResolvedValue([
+      { status: BookingStatus.RESERVED },
+    ]);
+
+    // Org requires approval and this reservation was never approved, so the
+    // scanner is the mobile entry point into ONGOING, so the guard must fire
+    // here, not just in the web checkout dialog.
+    (
+      db.bookingSettings.findUnique as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      requireApprovalForBase: true,
+      requireApprovalForSelfService: true,
+    });
+    (
+      db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({ ...reservedBooking, approvedAt: null });
+
+    await expect(
+      partialCheckoutBooking({
+        ...baseParams,
+        assetIds: ["asset-1"],
+      })
+    ).rejects.toThrow(/not been approved yet/);
+
+    // The transition write must not have happened.
+    expect(db.booking.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: BookingStatus.ONGOING }),
+      })
+    );
+  });
+
+  it("refuses an approver's first scan of a pending request too: approving comes first", async () => {
+    // The row lock still reads the booking RESERVED: this is its first scan.
+    (db.$queryRaw as ReturnType<typeof vitest.fn>).mockResolvedValue([
+      { status: BookingStatus.RESERVED },
+    ]);
+    vitest.mocked(hasPermission).mockResolvedValue(true);
+    (
+      db.bookingSettings.findUnique as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      requireApprovalForBase: true,
+      requireApprovalForSelfService: true,
+    });
+    (
+      db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({ ...reservedBooking, approvedAt: null });
+    (db.booking.findUnique as ReturnType<typeof vitest.fn>).mockResolvedValue({
+      status: BookingStatus.RESERVED,
+      approvedAt: null,
+    });
+
+    await expect(
+      partialCheckoutBooking({ ...baseParams, assetIds: ["asset-1"] })
+    ).rejects.toThrow(/Approve the request first/);
+    expect(db.booking.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: BookingStatus.ONGOING }),
+      })
+    );
+  });
+
+  it("uses the locked row's approval, not the pre-transaction snapshot", async () => {
+    expect.assertions(1);
+
+    // The row lock still reads the booking RESERVED: this is its first scan.
+    (db.$queryRaw as ReturnType<typeof vitest.fn>).mockResolvedValue([
+      { status: BookingStatus.RESERVED },
+    ]);
+
+    // Snapshot says approved; the row read under the lock says the approval
+    // was cleared (revert + re-reserve) while the scan was in flight.
+    (
+      db.bookingSettings.findUnique as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      requireApprovalForBase: true,
+      requireApprovalForSelfService: true,
+    });
+    (
+      db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({ ...reservedBooking, approvedAt: new Date() });
+    (db.booking.findUnique as ReturnType<typeof vitest.fn>).mockResolvedValue({
+      status: BookingStatus.RESERVED,
+      approvedAt: null,
+    });
+
+    await expect(
+      partialCheckoutBooking({
+        ...baseParams,
+        assetIds: ["asset-1"],
+      })
+    ).rejects.toThrow(/not been approved yet/);
+  });
+
   it("flips a RESERVED booking to ONGOING and scanned assets to CHECKED_OUT on the first partial scan", async () => {
     expect.assertions(4);
+    // The row lock still reads the booking RESERVED.
+    (db.$queryRaw as ReturnType<typeof vitest.fn>).mockResolvedValueOnce([
+      { status: BookingStatus.RESERVED },
+    ]);
 
     // First lookup loads the still-RESERVED booking; the post-update re-fetch
     // (which becomes the returned booking) reflects the ONGOING transition.
@@ -657,8 +795,64 @@ describe("partialCheckoutBooking", () => {
     });
   });
 
+  it.each([BookingStatus.ARCHIVED, BookingStatus.CANCELLED])(
+    "refuses the scan when the booking turned %s after it was read, writing nothing",
+    async (lockedStatus) => {
+      // Read RESERVED before the transaction; a concurrent archive or
+      // cancellation committed before the row lock was taken.
+      (
+        db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+      ).mockResolvedValue(reservedBooking);
+      (db.$queryRaw as ReturnType<typeof vitest.fn>).mockResolvedValueOnce([
+        { status: lockedStatus },
+      ]);
+
+      await expect(
+        partialCheckoutBooking({ ...baseParams, assetIds: ["asset-1"] })
+      ).rejects.toMatchObject({ status: 400 });
+      expect(db.booking.update).not.toHaveBeenCalled();
+      expect(db.asset.updateMany).not.toHaveBeenCalled();
+    }
+  );
+
+  it("refuses the scan when the booking was reverted to draft after it was read", async () => {
+    (
+      db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue(reservedBooking);
+    (db.$queryRaw as ReturnType<typeof vitest.fn>).mockResolvedValueOnce([
+      { status: BookingStatus.DRAFT },
+    ]);
+
+    await expect(
+      partialCheckoutBooking({ ...baseParams, assetIds: ["asset-1"] })
+    ).rejects.toMatchObject({ status: 400 });
+    expect(db.booking.update).not.toHaveBeenCalled();
+  });
+
+  it("leaves the status alone when a concurrent first scan already checked the booking out", async () => {
+    // Read RESERVED before the transaction, ONGOING under the lock.
+    (
+      db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue(reservedBooking);
+    (db.$queryRaw as ReturnType<typeof vitest.fn>).mockResolvedValueOnce([
+      { status: BookingStatus.ONGOING },
+    ]);
+
+    await partialCheckoutBooking({ ...baseParams, assetIds: ["asset-1"] });
+
+    expect(db.booking.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: expect.anything() }),
+      })
+    );
+  });
+
   it("adjusts the booking start date on the first early partial scan when the user opts to adjust", async () => {
     expect.assertions(1);
+    // The row lock still reads the booking RESERVED.
+    (db.$queryRaw as ReturnType<typeof vitest.fn>).mockResolvedValueOnce([
+      { status: BookingStatus.RESERVED },
+    ]);
 
     // reservedBooking.from is in the future, so this is an early checkout.
     (
@@ -682,6 +876,72 @@ describe("partialCheckoutBooking", () => {
         }),
       })
     );
+  });
+
+  describe("first scan of an expired reservation", () => {
+    /** The reservation's 8-hour window ended three weeks ago. */
+    const expiredFrom = new Date(Date.now() - 21 * 24 * 60 * 60 * 1000);
+    const expiredTo = new Date(expiredFrom.getTime() + 8 * 60 * 60 * 1000);
+    const expiredReservation = {
+      ...reservedBooking,
+      from: expiredFrom,
+      to: expiredTo,
+      originalFrom: null,
+      originalTo: null,
+    };
+
+    it("refuses the scan that made no choice, and writes nothing", async () => {
+      expect.assertions(3);
+      (
+        db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+      ).mockResolvedValue(expiredReservation);
+
+      await expect(
+        partialCheckoutBooking({ ...baseParams, assetIds: ["asset-1"] })
+      ).rejects.toThrow(/reserved period has already ended/);
+
+      expect(db.asset.updateMany).not.toHaveBeenCalled();
+      expect(db.booking.update).not.toHaveBeenCalled();
+    });
+
+    it("lands in OVERDUE with the dates untouched when scanned out as overdue", async () => {
+      expect.assertions(1);
+      // The row lock still reads the booking RESERVED.
+      (db.$queryRaw as ReturnType<typeof vitest.fn>).mockResolvedValueOnce([
+        { status: BookingStatus.RESERVED },
+      ]);
+      (
+        db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+      ).mockResolvedValue(expiredReservation);
+
+      await partialCheckoutBooking({
+        ...baseParams,
+        assetIds: ["asset-1"],
+        intentChoice: CheckoutIntentEnum["without-adjusted-date"],
+      });
+
+      expect(db.booking.update).toHaveBeenCalledWith(
+        expect.objectContaining({ data: { status: BookingStatus.OVERDUE } })
+      );
+    });
+
+    it("refuses a new end date from a batch, and writes nothing", async () => {
+      expect.assertions(2);
+      // why: a batch judges only its own items against the window; the whole
+      // booking's new window is the full check-out's job.
+      (
+        db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+      ).mockResolvedValue(expiredReservation);
+
+      await expect(
+        partialCheckoutBooking({
+          ...baseParams,
+          assetIds: ["asset-1"],
+          intentChoice: CheckoutIntentEnum["with-new-end-date"],
+        })
+      ).rejects.toThrow(/Use Check out on the booking page/);
+      expect(db.booking.update).not.toHaveBeenCalled();
+    });
   });
 
   it("records one BOOKING_PARTIAL_CHECKOUT event per scanned asset", async () => {
@@ -829,8 +1089,81 @@ describe("partialCheckoutBooking", () => {
     );
   });
 
+  it("writes one check-out line per asset, with its own method, when the batch closes the booking through the full check-out", async () => {
+    expect.assertions(1);
+
+    // Every row of the reserved booking in one web batch, ba-2 ticked rather
+    // than scanned. The full check-out the batch hands over to writes each
+    // asset's line; the partial path's own "checked out via partial
+    // check-out" line must not appear as well.
+    const withSlices = {
+      ...reservedBooking,
+      bookingAssets: reservedBooking.bookingAssets.map((ba, i) => ({
+        ...ba,
+        id: `ba-${i + 1}`,
+        assetId: ba.asset.id,
+      })),
+    };
+    (db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>)
+      .mockResolvedValueOnce(withSlices)
+      .mockResolvedValueOnce(withSlices)
+      .mockResolvedValue({ ...withSlices, status: BookingStatus.ONGOING });
+    // why: the full check-out reads the slices leaving now by their markers
+    // (an `OR` of never out, or out and fully back); none has left yet. Every
+    // other read keeps the suite's default.
+    const pivotRead = db.bookingAsset.findMany as unknown as Mock<
+      (args?: { where?: { OR?: unknown } }) => Promise<unknown>
+    >;
+    const pivotDefault = pivotRead.getMockImplementation();
+    pivotRead.mockImplementation((args) =>
+      args?.where?.OR
+        ? Promise.resolve(
+            withSlices.bookingAssets.map((ba) => ({
+              id: ba.id,
+              assetId: ba.assetId,
+              assetKitId: null,
+              quantity: 1,
+            }))
+          )
+        : pivotDefault?.(args) ?? Promise.resolve([])
+    );
+
+    await partialCheckoutBooking({
+      ...baseParams,
+      assetIds: ["asset-1", "asset-2", "asset-3"],
+      provenance: {
+        surface: "web",
+        method: "scanned",
+        selectedBookingAssetIds: ["ba-2"],
+      },
+    });
+
+    const actor =
+      '{% link to="/settings/team/users/user-1" text="Test User" /%}';
+    const bookingLink =
+      '{% link to="/bookings/booking-1" text="Test Booking" /%}';
+    const checkOutLines = (createNotes as Mock).mock.calls
+      .map(([args]) => args as { content: string; assetIds: string[] })
+      .filter((args) => args.content.includes("checked out"))
+      .map((args) => ({ content: args.content, assetIds: args.assetIds }));
+    expect(checkOutLines).toEqual([
+      {
+        content: `${actor} checked out asset with ${bookingLink} (scanned on the web).`,
+        assetIds: ["asset-1", "asset-3"],
+      },
+      {
+        content: `${actor} checked out asset with ${bookingLink} (selected on the web).`,
+        assetIds: ["asset-2"],
+      },
+    ]);
+  });
+
   it("records BOOKING_STATUS_CHANGED RESERVED → ONGOING on the batch that checks the booking out", async () => {
     expect.assertions(1);
+    // The row lock still reads the booking RESERVED.
+    (db.$queryRaw as ReturnType<typeof vitest.fn>).mockResolvedValueOnce([
+      { status: BookingStatus.RESERVED },
+    ]);
 
     // The post-update re-fetch carries the status the batch wrote.
     (db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>)
@@ -1594,7 +1927,7 @@ describe("partialCheckoutBooking - quantity-tracked dispositions", () => {
         assetKitId: null,
       },
     ]);
-    // why: legacy per-slice cap read shape (`computeBookingAssetSliceRemaining`,
+    // why: legacy per-slice cap read shape (`computeBookingCheckinRemaining`,
     // the check-IN helper) still uses findUnique elsewhere; keep the default so
     // any check-in-adjacent path in these fixtures stays healthy.
     (
@@ -1835,6 +2168,105 @@ describe("partialCheckoutBooking - quantity-tracked dispositions", () => {
       },
       select: { id: true },
     });
+  });
+
+  it("counts every slice that moves the same units out in one statement", async () => {
+    expect.assertions(3);
+
+    // Two slices of one QUANTITY_TRACKED asset (standalone 10, kit-driven 20),
+    // each sending 4 units out in the same session.
+    const multiSliceBooking = {
+      ...qtyOnlyBooking,
+      status: BookingStatus.ONGOING,
+      _count: { bookingAssets: 2 },
+      bookingAssets: [
+        {
+          id: "ba-standalone",
+          quantity: 10,
+          asset: {
+            id: "asset-battery",
+            status: AssetStatus.AVAILABLE,
+            type: AssetType.QUANTITY_TRACKED,
+            title: "Batteries",
+            unitOfMeasure: null,
+            assetKits: [],
+          },
+        },
+        {
+          id: "ba-kit",
+          quantity: 20,
+          asset: {
+            id: "asset-battery",
+            status: AssetStatus.AVAILABLE,
+            type: AssetType.QUANTITY_TRACKED,
+            title: "Batteries",
+            unitOfMeasure: null,
+            assetKits: [{ kitId: "kit-1" }],
+          },
+        },
+      ],
+    };
+    (
+      db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue(multiSliceBooking);
+
+    // why: fully-shaped BookingAsset pivot rows so the batched slice helper
+    // resolves each slice by id and pools claims across the two same-asset
+    // slices. Booked total across both = 10 + 20 = 30 (asset-level remaining).
+    (
+      db.bookingAsset.findMany as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue([
+      {
+        id: "ba-standalone",
+        assetId: "asset-battery",
+        quantity: 10,
+        assetKitId: null,
+      },
+      {
+        id: "ba-kit",
+        assetId: "asset-battery",
+        quantity: 20,
+        assetKitId: "kit-1",
+      },
+    ]);
+    // why: the qty loop locks the asset per disposition; return the battery.
+    (
+      quantityLock.lockAssetForQuantityUpdate as ReturnType<typeof vitest.fn>
+    ).mockResolvedValue({
+      id: "asset-battery",
+      title: "Batteries",
+      type: AssetType.QUANTITY_TRACKED,
+      unitOfMeasure: null,
+      quantity: 30,
+    });
+
+    await partialCheckoutBooking({
+      ...baseParams,
+      checkouts: [
+        {
+          assetId: "asset-battery",
+          bookingAssetId: "ba-standalone",
+          quantity: 4,
+        },
+        { assetId: "asset-battery", bookingAssetId: "ba-kit", quantity: 4 },
+      ],
+    });
+
+    // Both slices move 4 units, so one write covers them both rather than
+    // one write per slice.
+    const counterWrites = (
+      db.bookingAsset.updateMany as ReturnType<typeof vitest.fn>
+    ).mock.calls
+      .map(([args]) => args)
+      .filter((args) => args?.data?.checkedOutQuantity);
+    expect(counterWrites).toHaveLength(1);
+    expect(counterWrites[0].data).toEqual({
+      checkedOutQuantity: { increment: 4 },
+    });
+    expect([...counterWrites[0].where.id.in].sort()).toEqual([
+      "ba-kit",
+      "ba-standalone",
+    ]);
   });
 
   it("records BOTH slices of a same-asset multi-slice checkout positionally (standalone + kit in one session)", async () => {
@@ -2157,7 +2589,7 @@ describe("partialCheckoutBooking - quantity-tracked dispositions", () => {
           },
         ])
       );
-      // Per-slice cap reads (`computeBookingAssetSliceRemaining`) resolve each
+      // Per-slice cap reads (`computeBookingCheckinRemaining`) resolve each
       // slice's booked quantity by id; no prior consumption → full cap.
       (
         db.bookingAsset.findUnique as ReturnType<typeof vitest.fn>
@@ -2478,7 +2910,7 @@ describe("partialCheckoutBooking - quantity-tracked dispositions", () => {
       const note = partialCheckoutNoteContent();
       // Kit slice labelled + slice-level totals; fully out → no "still booked".
       expect(note).toContain(
-        "· in kit Kittington (100 of 100 boxes checked out)"
+        '· in kit {% name text="Kittington" /%} (100 of 100 boxes checked out)'
       );
       expect(note).not.toContain("still booked");
     });
@@ -2676,6 +3108,47 @@ describe("partialCheckoutBooking - quantity-tracked dispositions", () => {
       expect(note).not.toContain('{% link to="javascript');
       // Still labelled as a kit slice (with the sanitized name).
       expect(note).toContain("in kit");
+    });
+
+    it("keeps a URL-shaped Kit.name inside a name tag in the checkout note", async () => {
+      // Kit.name is free-form user input; a name shaped like a URL must never
+      // reach the note as bare text, where it would become a link.
+      const evilKitName = URL_SHAPED_VALUE;
+      const booking = makeGlovesBooking();
+      // Poison the kit slice's (index 1 = ba-kit) kit name.
+      booking.bookingAssets[1].asset.assetKits = [
+        { id: "ak-kittington", kitId: "kit-1", kit: { name: evilKitName } },
+      ];
+      (
+        db.booking.findUniqueOrThrow as ReturnType<typeof vitest.fn>
+      ).mockResolvedValue(booking);
+      // In-tx kit-info read: no complete kit named, so the note's items body is
+      // the per-slice fragment (which carries the kit label under test).
+      (db.asset.findMany as ReturnType<typeof vitest.fn>).mockImplementation(
+        (args?: { where?: { id?: { in?: string[] } } }) => {
+          const ids = args?.where?.id?.in ?? [];
+          return Promise.resolve(
+            ids.map((id) => ({
+              id,
+              title: "Gloves",
+              status: AssetStatus.AVAILABLE,
+              bookingAssets: [],
+              assetKits: [],
+            }))
+          );
+        }
+      );
+
+      await partialCheckoutBooking({
+        ...baseParams,
+        checkouts: [
+          { assetId: "asset-gloves", bookingAssetId: "ba-kit", quantity: 50 },
+        ],
+      });
+
+      const note = partialCheckoutNoteContent();
+      expect(note).toBeDefined();
+      expectValueOnlyInTag(note!, URL_SHAPED_VALUE, ["name"]);
     });
 
     /**
@@ -3072,14 +3545,23 @@ describe("partialCheckoutBooking - quantity-tracked dispositions", () => {
       );
     }
 
-    /** Units this check-out added to a slice's checked-out count, by slice. */
+    /**
+     * Units this check-out added to a slice's checked-out count, one
+     * `[sliceId, units]` pair per slice. A write covers every slice that moves
+     * the same number of units, so each is expanded back to its slices.
+     */
     function checkedOutIncrements() {
       return (
         db.bookingAsset.updateMany as ReturnType<typeof vitest.fn>
       ).mock.calls
         .map(([args]) => args)
         .filter((args) => args?.data?.checkedOutQuantity)
-        .map((args) => [args.where.id, args.data.checkedOutQuantity.increment]);
+        .flatMap((args) =>
+          (args.where.id.in as string[]).map((sliceId) => [
+            sliceId,
+            args.data.checkedOutQuantity.increment,
+          ])
+        );
     }
 
     it("refuses a scan that sends out more units than the pool has free", async () => {
@@ -3844,7 +4326,7 @@ describe("computeBookingAssetSliceRemainingToCheckOut", () => {
 
     // Single-slice QT asset booked for 50 units; prior session checked out 5.
     // The slice itself has never been checked IN — the previous helper choice
-    // (`computeBookingAssetSliceRemaining`, IN-side) would have returned 50
+    // (`computeBookingCheckinRemaining`, IN-side) would have returned 50
     // here and then `partialCheckoutBooking` would have rejected the batch.
     (
       db.bookingAsset.findUnique as ReturnType<typeof vitest.fn>
@@ -4150,7 +4632,7 @@ describe("getRemainingCheckoutPayload", () => {
     // Repro for the "Check out remaining" regression on partially-checked-out
     // QT assets: Pencils booked for 50, a prior PartialBookingCheckout already
     // claimed 5 units. The previous helper choice
-    // (`computeBookingAssetSliceRemaining`, IN-side) returned the full 50 here
+    // (`computeBookingCheckinRemaining`, IN-side) returned the full 50 here
     // (the slice had never been checked in), so the action pushed
     // `{ quantity: 50 }` into the batch and `partialCheckoutBooking` then
     // rejected the claim with "Only 45 units left to check out for Pencils".

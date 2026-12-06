@@ -47,6 +47,7 @@ import {
   BOOKING_RESERVE_BLOCKED_LABELS,
   kitsWithoutActiveAssetsRefusal,
 } from "@shelf/labels";
+import type { RolePolicy } from "@shelf/permissions";
 import { isBefore } from "date-fns";
 import { DateTime } from "luxon";
 import { redirect } from "react-router";
@@ -60,15 +61,21 @@ import type { SortingDirection } from "~/components/list/filters/sort-by";
 import { partialCheckinAssetsSchema } from "~/components/scanner/drawer/uses/partial-checkin-drawer";
 import { partialCheckoutAssetsSchema } from "~/components/scanner/drawer/uses/partial-checkout-drawer";
 import { db, type ExtendedPrismaClient } from "~/database/db.server";
+import { LONG_TRANSACTION_OPTIONS } from "~/database/transaction-options.server";
 import { bookingUpdatesTemplateString } from "~/emails/bookings-updates-template";
 import { sendEmail } from "~/emails/mail.server";
-import type { BookingEmailActor, BookingForEmail } from "~/emails/types";
+import type {
+  BookingEmailActor,
+  BookingEmailActorLabel,
+  BookingForEmail,
+} from "~/emails/types";
 import { lockAssetsForArchiveGuard } from "~/modules/asset/archive-lock.server";
 import {
   ACTIVE_BOOKING_STATUSES,
   assertAssetQuantitiesAvailable,
   getAssetAvailability,
   getAssetAvailabilityBatch,
+  RESERVATION_REDUCING_CATEGORIES,
 } from "~/modules/asset/availability.server";
 import {
   reconcileManualPlacementsForStockDecrease,
@@ -93,17 +100,29 @@ import {
   loadActorBestEffort,
   lockModelsForOutstandingRequests,
   RESERVATION_BATCH_TX_TIMEOUT_MS,
+  reserveModelsUpToAvailability,
   writeBookingModelRequestInTx,
 } from "~/modules/booking-model-request/service.server";
+import type { ReducedModelReservation } from "~/modules/booking-model-request/service.server";
 import { checkAndNotifyLowStock } from "~/modules/consumption-log/low-stock.server";
-import { lockAssetForQuantityUpdate } from "~/modules/consumption-log/quantity-lock.server";
+import {
+  lockAssetForQuantityUpdate,
+  lockAssetRowsForQuantityUpdate,
+  lockEveryAssetForQuantityUpdate,
+} from "~/modules/consumption-log/quantity-lock.server";
 import { createConsumptionLog } from "~/modules/consumption-log/service.server";
+import {
+  readStockState,
+  recordStockChanges,
+  type StockChangeInput,
+} from "~/modules/consumption-log/stock-ledger.server";
 import {
   emitAssetKitDetachmentNotes,
   removeDestroyedUnitsFromKits,
   type DestroyedKitUnitsResult,
   type EmptiedKitMembership,
 } from "~/modules/kit/service.server";
+import { bookingEmailSubject } from "~/modules/push/messages";
 import { assetQtyMeta, formatUnitCount } from "~/utils/asset-quantity";
 import {
   bookingAddableStatusClause,
@@ -112,7 +131,16 @@ import {
   assertCanDuplicateBooking,
   validateBookingOwnership,
 } from "~/utils/booking-authorization.server";
-import { canUserRemoveBookingAssets } from "~/utils/bookings";
+import {
+  canUserRemoveBookingAssets,
+  isBookingPendingApproval,
+  isBookingApprovalEnabled,
+  roleReservesAsRequest,
+  BOOKING_APPROVAL_SWITCHES_SELECT,
+  BOOKING_APPROVAL_ENABLED_WHERE,
+  PENDING_APPROVAL_NOTE_STATUS,
+  type BookingApprovalSwitches,
+} from "~/utils/bookings";
 import { getStatusClasses, isOneDayEvent } from "~/utils/calendar";
 import { getClientHint, type ClientHint } from "~/utils/client-hints";
 import { DATE_TIME_FORMAT } from "~/utils/constants";
@@ -145,7 +173,11 @@ import {
   getCurrentSearchParams,
   parseData,
 } from "~/utils/http.server";
-import { ALL_SELECTED_KEY, getParamsValues } from "~/utils/list";
+import {
+  ALL_SELECTED_KEY,
+  getParamsValues,
+  resolveListSort,
+} from "~/utils/list";
 import { Logger } from "~/utils/logger";
 import {
   wrapAssetWithCountForNote,
@@ -158,6 +190,7 @@ import {
   wrapBookingStatusForNote,
   wrapCustodianForNote,
   wrapDescriptionForNote,
+  wrapNameForNote,
 } from "~/utils/markdoc-wrappers";
 import {
   assertAssetsAreNotArchived,
@@ -177,6 +210,8 @@ import type { RoleAccess } from "~/utils/permissions/role-access";
 import { QueueNames, scheduler } from "~/utils/scheduler.server";
 import { resolveUserDisplayName } from "~/utils/user";
 import type { MergeInclude } from "~/utils/utils";
+import { buildCalendarCustodian } from "./calendar-custodian";
+import { resolveSentUnits } from "./checkin-receipt";
 import {
   attributeDispositionsByBookingAsset,
   attributeSessionCheckoutToSlices,
@@ -197,26 +232,39 @@ import {
 import type { SourceLocationSubmission } from "./checkout-source-location";
 import {
   checkinPlacementSources,
+  checkinStockEvents,
   parseSourceLocationsFromFormData,
   sliceForDisposition,
-  untaggedCheckinPlacementSources,
+  spreadUntaggedCheckin,
+  placementSourcesForShares,
+  type UntaggedCheckinShare,
 } from "./checkout-source-location";
 import { recordCheckoutSourceLocations } from "./checkout-source-location.server";
 import {
+  findClashingReservations,
+  resolveHeldKits,
+} from "./clash-reservations.server";
+import { earliestClashStart } from "./clashing-bookings";
+import {
   ADDABLE_BOOKING_STATUSES,
   BOOKING_COMMON_INCLUDE,
+  BOOKING_LIST_SORT_FIELDS,
   BOOKING_INCLUDE_FOR_EMAIL,
   BOOKING_INCLUDE_FOR_RESERVATION_EMAIL,
   BOOKING_SCHEDULER_EVENTS_ENUM,
   BOOKING_WITH_ASSETS_INCLUDE,
   BOOKINGS_LIST_ASSETS_INCLUDE,
+  bookingStatusFilterWhereParams,
 } from "./constants";
 import type {
   ReservationEmailAsset,
   ReservationEmailModelRequest,
 } from "./constants";
+import { bookingDraftVisibilityClause } from "./draft-visibility";
 import {
   assetReservedEmailContent,
+  bookingApprovedEmailContent,
+  bookingRequestReceivedEmailContent,
   cancelledBookingEmailContent,
   completedBookingEmailContent,
   deletedBookingEmailContent,
@@ -226,6 +274,12 @@ import {
   sendBookingUpdatedEmail,
   sendCheckinReminder,
 } from "./email-helpers";
+import {
+  getAssetsStillOutForExtend,
+  getKitMembershipIdsStillOut,
+  getQuantityAssetIdsStillOut,
+  isExtendableStatus,
+} from "./extend-eligibility";
 import {
   buildAddToActiveBookingBlockerWhere,
   hasAssetBookingConflicts,
@@ -240,7 +294,20 @@ import {
 } from "./kit-conflicts.server";
 import { assertScannedUnitsAreNotKitMembers } from "./kit-member-scan-guard.server";
 import { getBookingNotificationRecipients } from "./notification-recipients.server";
-import type { NotificationRecipient } from "./notification-recipients.server";
+import type {
+  BookingEventType,
+  NotificationRecipient,
+} from "./notification-recipients.server";
+import {
+  sendBookingPushToCustodian,
+  sendBookingPushToReplacedCustodian,
+} from "./push.server";
+import {
+  actorReservesAsRequest,
+  applyRequestGrowthRule,
+  requestGrowthRefusal,
+} from "./request-change.server";
+import { readBookingRequestVersion } from "./request-version.server";
 import { resolveSliceKitIds } from "./slice-kit-attribution";
 import {
   isSliceOutByMarker,
@@ -254,10 +321,12 @@ import type {
 } from "./types";
 import {
   assertBookingIsCheckinable,
+  assertBookingIsApproved,
   assertBookingIsOpen,
   assertBulkSelectionWithinOwnership,
   createBookingConflictConditions,
   lockBookingForStatusCheck,
+  touchBookingVersion,
   getBookingOwnershipScope,
   isBookingExpired,
 } from "./utils.server";
@@ -267,56 +336,77 @@ import {
   createSystemBookingNote,
   createSystemBookingNotes,
 } from "../booking-note/service.server";
-import { createNotes } from "../note/service.server";
+import { createNotes, createNotesPerAsset } from "../note/service.server";
 
 import { TAG_WITH_COLOR_SELECT } from "../tag/constants";
+import { USER_NAME_SELECT } from "../user/fields";
 import { getUserByID } from "../user/service.server";
 
 const label: ErrorLabel = "Booking";
 
+/** The interactive-transaction client `db.$transaction` hands its callback. */
+type BookingTx = Parameters<Parameters<typeof db.$transaction>[0]>[0];
+
 /**
- * Sends a booking email to all resolved notification recipients.
- * Each recipient gets an individual email with personalized footer.
- */
-/**
- * Sends an individual personalized email to each resolved notification
- * recipient. Each email includes a per-recipient footer that explains
- * why the person received the notification (e.g., "you are the custodian",
- * "you manage bookings in the workspace"), driven by `recipient.reason`.
+ * Runs `fn` in an interactive transaction on
+ * `RESERVATION_BATCH_TX_TIMEOUT_MS` instead of Prisma's 5s default.
  *
- * Emails are fired concurrently (non-awaited `sendEmail` calls) to avoid
- * blocking the booking flow on slow SMTP delivery.
+ * For writes that add many assets to a booking at once. Every added asset
+ * that fills a model reservation claims its unit with a round trip of its own,
+ * so a large add (a hundred-item scan session, a select-all from the assets
+ * index) outlasts the default on a remote database and rolls back with
+ * `P2028`, adding nothing.
+ *
+ * @param fn - The transaction body.
+ * @returns Whatever `fn` returns.
+ */
+function assetBatchTx<T>(fn: (tx: BookingTx) => Promise<T>): Promise<T> {
+  return db.$transaction(fn, { timeout: RESERVATION_BATCH_TX_TIMEOUT_MS });
+}
+
+/**
+ * Sends a booking event's notifications: an individual email to each resolved
+ * recipient, and one push to the custodian among them.
+ *
+ * Each email carries a footer that explains why the person received it (e.g.
+ * "you are the custodian", "you manage bookings in the workspace"), driven by
+ * `recipient.reason`. Emails are fired concurrently (non-awaited `sendEmail`
+ * calls) so slow SMTP delivery never blocks the booking flow, and the push is
+ * queued the same way.
  *
  * Each recipient's date/time formatting is resolved from their already-loaded
  * row (the four raw pref fields on `NotificationRecipient`) via the pure
- * `resolveFormatPrefs` — no per-recipient DB fetch (avoids an N+1). The
+ * `resolveFormatPrefs`, so the fan-out makes no per-recipient DB fetch. The
  * `buildText`/`buildHeading` callbacks receive those resolved prefs so the
  * plain-text body and heading dates honor each recipient.
  *
+ * @param eventType - The booking event; picks the email subject and the push
+ *   wording
  * @param recipients - Pre-resolved list from `getBookingNotificationRecipients()`
  * @param booking - The booking data used to render the email template
- * @param subject - Email subject line
  * @param buildText - Builds the plain-text body from a recipient's resolved prefs
  *   and the actor, passed together so the text and HTML lines always agree
  * @param buildHeading - Builds the HTML heading from a recipient's resolved prefs
  * @param hints - Acting user's hints, only the null-field fallback for recipients
  * @param actor - Who acted and when, shown under the heading and handed to
  *   `buildText` for the plain-text body
+ * @param actorUserId - The user who acted, left out of the push
  * @param templateProps - Additional props forwarded to the email template
  */
 async function sendBookingEmailToAllRecipients({
+  eventType,
   recipients,
   booking,
-  subject,
   buildText,
   buildHeading,
   hints,
   actor,
+  actorUserId,
   templateProps,
 }: {
+  eventType: BookingEventType;
   recipients: NotificationRecipient[];
   booking: BookingForEmail;
-  subject: string;
   /** From `resolveBookingEmailActor`; `undefined` leaves the line out. */
   actor: BookingEmailActor | undefined;
   /**
@@ -332,14 +422,18 @@ async function sendBookingEmailToAllRecipients({
   buildHeading: (prefs: ResolvedFormatPrefs) => string;
   /** Acting user's hints — only the null-field fallback for recipients. */
   hints: ClientHint;
+  actorUserId: string | undefined;
   templateProps?: {
     hideViewButton?: boolean;
     cancellationReason?: string;
+    revertReason?: string;
     changes?: string[];
     assets?: ReservationEmailAsset[];
     modelRequests?: ReservationEmailModelRequest[];
   };
 }) {
+  const subject = bookingEmailSubject(eventType, booking.name);
+
   for (const recipient of recipients) {
     // Recipient prefs resolved from the ALREADY-LOADED row (raw pref fields on
     // NotificationRecipient); hints is the null-field fallback only. Pure —
@@ -364,6 +458,14 @@ async function sendBookingEmailToAllRecipients({
       html,
     });
   }
+
+  sendBookingPushToCustodian({
+    eventType,
+    booking,
+    recipients,
+    hints,
+    actorUserId,
+  });
 }
 
 async function cancelScheduler(
@@ -492,6 +594,13 @@ async function recordBookingStatusChangedEvent({
  * @param userId - ID of the user who performed the action (if manual)
  * @param action - Optional custom action description (e.g., "checked-out", "checked-in")
  * @param custodianUserId - Optional custodian user ID for status badge extra info
+ * @param fromPendingApproval - The booking was a reservation request waiting for approval
+ * @param toPendingApproval - The transition made the booking a reservation request
+ *
+ * The two approval flags change only the note's wording and chips: a request is
+ * stored as RESERVED, but its requester does not hold a reservation yet, so the
+ * note shows "Pending approval" where the status would read RESERVED. The
+ * `BOOKING_STATUS_CHANGED` event keeps the stored statuses for reports.
  */
 export async function createStatusTransitionNote({
   bookingId,
@@ -502,6 +611,8 @@ export async function createStatusTransitionNote({
   action,
   custodianUserId,
   methodClause = "",
+  fromPendingApproval = false,
+  toPendingApproval = false,
 }: {
   bookingId: string;
   organizationId: string;
@@ -516,9 +627,19 @@ export async function createStatusTransitionNote({
    * note; a system transition has no method.
    */
   methodClause?: string;
+  fromPendingApproval?: boolean;
+  toPendingApproval?: boolean;
 }) {
-  const fromStatusBadge = wrapBookingStatusForNote(fromStatus, custodianUserId);
-  const toStatusBadge = wrapBookingStatusForNote(toStatus, custodianUserId);
+  const fromStatusBadge = fromPendingApproval
+    ? wrapBookingStatusForNote(PENDING_APPROVAL_NOTE_STATUS)
+    : wrapBookingStatusForNote(fromStatus, custodianUserId);
+  const toStatusBadge = toPendingApproval
+    ? wrapBookingStatusForNote(PENDING_APPROVAL_NOTE_STATUS)
+    : wrapBookingStatusForNote(toStatus, custodianUserId);
+  // A request is made, not a reservation: the requester holds nothing yet.
+  const transitionAction = toPendingApproval
+    ? "requested a reservation"
+    : undefined;
 
   let content: string;
 
@@ -535,7 +656,9 @@ export async function createStatusTransitionNote({
     const userLink = wrapUserLinkForNote({ ...user, id: userId });
 
     const actionText =
-      action || getActionTextFromTransition(fromStatus, toStatus);
+      action ||
+      transitionAction ||
+      getActionTextFromTransition(fromStatus, toStatus);
     content = `${userLink} ${actionText}${methodClause}. Status changed from ${fromStatusBadge} to ${toStatusBadge}`;
   } else {
     // System-initiated transition
@@ -557,6 +680,50 @@ export async function createStatusTransitionNote({
     fromStatus,
     toStatus,
   });
+}
+
+/**
+ * The status clause an approval note ends with. Approving does not change the
+ * stored status (the booking stays RESERVED), but for the requester the request
+ * becomes a reservation, so the note reads like the other status changes.
+ */
+function approvalStatusClause(): string {
+  return `. Status changed from ${wrapBookingStatusForNote(
+    PENDING_APPROVAL_NOTE_STATUS
+  )} to ${wrapBookingStatusForNote(BookingStatus.RESERVED)}`;
+}
+
+/**
+ * Which of these bookings are reservation requests still waiting for approval,
+ * for the wording of the notes a revert, cancel or archive writes. Pass the
+ * snapshots read before the change. The workspace's switches are read once,
+ * and only when one of the bookings could be pending.
+ *
+ * @param args.organizationId - The bookings' workspace
+ * @param args.bookings - Status and approval of each booking before the change
+ * @returns The ids of the bookings that were pending approval
+ */
+async function pendingApprovalBookingIds({
+  organizationId,
+  bookings,
+}: {
+  organizationId: Organization["id"];
+  bookings: Pick<Booking, "id" | "status" | "approvedAt">[];
+}): Promise<Set<Booking["id"]>> {
+  const candidates = bookings.filter((booking) =>
+    isBookingPendingApproval({
+      status: booking.status,
+      approvedAt: booking.approvedAt,
+      requireBookingApproval: true,
+    })
+  );
+  if (candidates.length === 0) return new Set();
+  const switches = await db.bookingSettings.findUnique({
+    where: { organizationId },
+    select: BOOKING_APPROVAL_SWITCHES_SELECT,
+  });
+  if (!isBookingApprovalEnabled(switches)) return new Set();
+  return new Set(candidates.map((booking) => booking.id));
 }
 
 /**
@@ -585,6 +752,9 @@ export function getActionTextFromTransition(
     case "COMPLETE->ARCHIVED":
     case "RESERVED->ARCHIVED":
       return "archived the booking";
+    // "Discard draft": members who may not delete drop a draft by archiving it.
+    case "DRAFT->ARCHIVED":
+      return "discarded the draft";
     default:
       return "changed the booking status";
   }
@@ -611,12 +781,26 @@ export function getSystemActionText(
   }
 }
 
+/**
+ * Schedules a booking's next lifecycle job and stores its id as the booking's
+ * `activeSchedulerReference`.
+ *
+ * @param params.data - The job payload; `data.id` is the booking
+ * @param params.when - When the job fires
+ * @param params.expected - The booking state this job was planned for. When
+ *   given, the reference is stored only while the booking still has this end
+ *   and this reference; otherwise a concurrent write has planned its own job,
+ *   so the new one is cancelled and the booking left as it is.
+ * @throws {ShelfError} When the job cannot be sent or stored
+ */
 export async function scheduleNextBookingJob({
   data,
   when,
+  expected,
 }: {
   data: SchedulerData;
   when: Date;
+  expected?: { to: Date; activeSchedulerReference: string | null };
 }) {
   try {
     const id = await scheduler.sendAfter(
@@ -625,6 +809,21 @@ export async function scheduleNextBookingJob({
       {},
       when
     );
+    if (expected) {
+      const { count } = await db.booking.updateMany({
+        // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: internal scheduler bookkeeping; data.id always comes from a booking already org-validated by the caller and SchedulerData carries no organizationId; this only writes activeSchedulerReference, not a data read
+        where: {
+          id: data.id,
+          to: expected.to,
+          activeSchedulerReference: expected.activeSchedulerReference,
+        },
+        data: { activeSchedulerReference: id },
+      });
+      if (count === 0) {
+        await cancelScheduler({ id: data.id, activeSchedulerReference: id });
+      }
+      return;
+    }
     await db.booking.update({
       // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: internal scheduler bookkeeping; data.id always comes from a booking already org-validated by every caller (e.g. checkoutBooking L1265, reserveBooking L1020) and SchedulerData carries no organizationId; this only writes activeSchedulerReference, not a data read
       where: { id: data.id },
@@ -1035,17 +1234,15 @@ export async function createBooking({
   hints,
 }: {
   /**
-   * Booking object that contains all the required fields to create a booking
+   * Booking object that contains all the required fields to create a booking.
+   *
+   * There is no custodian user field: the custodian user is always the user
+   * linked to `custodianTeamMemberId` in the database, so a request cannot
+   * pair one member with another member's user.
    */
   booking: Pick<
     Booking,
-    | "name"
-    | "description"
-    | "creatorId"
-    | "custodianUserId"
-    | "organizationId"
-    | "from"
-    | "to"
+    "name" | "description" | "creatorId" | "organizationId" | "from" | "to"
   > & { custodianTeamMemberId: string; tags: { id: string }[] };
 
   /**
@@ -1206,12 +1403,6 @@ export async function createBooking({
       assetId: id,
     }));
 
-    if (booking.custodianUserId) {
-      dataToCreate.custodianUser = {
-        connect: { id: booking.custodianUserId },
-      };
-    }
-
     if (booking.tags.length > 0) {
       dataToCreate.tags = {
         connect: booking.tags,
@@ -1355,7 +1546,7 @@ export async function createBooking({
           );
         }
 
-        await assertTeamMemberBelongsToOrg(
+        const custodian = await assertTeamMemberBelongsToOrg(
           {
             teamMemberId: booking.custodianTeamMemberId,
             organizationId: booking.organizationId,
@@ -1363,16 +1554,21 @@ export async function createBooking({
           tx
         );
 
-        // SECURITY (cross-org IDOR): custodianUserId is also request input and a
-        // valid team member does not prove the paired user belongs to the org.
-        if (booking.custodianUserId) {
+        // The custodian user is the one linked to the team member row, never
+        // a request value. A member without a user (NRM) leaves it unset.
+        // The membership check keeps a member whose user has left the
+        // workspace from linking that user.
+        if (custodian.userId) {
           await assertUserBelongsToOrg(
             {
-              userId: booking.custodianUserId,
+              userId: custodian.userId,
               organizationId: booking.organizationId,
             },
             tx
           );
+          dataToCreate.custodianUser = {
+            connect: { id: custodian.userId },
+          };
         }
 
         const created = await tx.booking.create({
@@ -1543,6 +1739,9 @@ export async function createBooking({
  * Used when the user clicks the save booking to simply update the booking information
  * It only updates dates & custodian if the booking is in DRAFT state
  * In other ongoing states, it just updates name and description
+ *
+ * The custodian user is read from the `custodianTeamMemberId` row in this
+ * organization, never taken from the caller.
  */
 export async function updateBasicBooking({
   id,
@@ -1550,7 +1749,6 @@ export async function updateBasicBooking({
   from,
   to,
   custodianTeamMemberId,
-  custodianUserId,
   description,
   organizationId,
   tags,
@@ -1564,7 +1762,6 @@ export async function updateBasicBooking({
     | "from"
     | "to"
     | "custodianTeamMemberId"
-    | "custodianUserId"
     | "description"
     | "organizationId"
   >
@@ -1693,7 +1890,7 @@ export async function updateBasicBooking({
         // input. Prove the team member belongs to this booking's
         // organization before connecting it, so an attacker cannot assign a
         // foreign-org team member as the custodian.
-        await assertTeamMemberBelongsToOrg({
+        const custodian = await assertTeamMemberBelongsToOrg({
           teamMemberId: custodianTeamMemberId,
           organizationId,
         });
@@ -1703,18 +1900,19 @@ export async function updateBasicBooking({
         };
 
         /**
-         * If a userId is passed, meaning the team member is connected to a user, we connct to it.
-         * This will override the value if there were any previous custodians`
+         * The custodian user is the one linked to the team member row, never
+         * a request value, so a request cannot pair one member with another
+         * member's user. A member linked to a user connects it, replacing any
+         * previous custodian user.
          */
-        if (custodianUserId) {
-          // SECURITY (cross-org IDOR): custodianUserId is request input; a
-          // valid team member does not prove the paired user is in this org.
+        if (custodian.userId) {
+          // A member whose user has left the workspace must not link that user.
           await assertUserBelongsToOrg({
-            userId: custodianUserId,
+            userId: custodian.userId,
             organizationId,
           });
           dataToUpdate.custodianUser = {
-            connect: { id: custodianUserId },
+            connect: { id: custodian.userId },
           };
         } else if (booking.custodianUserId) {
           /**
@@ -1736,10 +1934,35 @@ export async function updateBasicBooking({
       }
     }
 
-    const updatedBooking = await db.booking.update({
-      // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: booking id already org-checked via findUniqueOrThrow({where:{id,organizationId}}) at L619; this is the write on that same proven id
-      where: { id: booking.id },
-      data: dataToUpdate,
+    const updatedBooking = await db.$transaction(async (tx) => {
+      // Dates and custodian are written only on a draft, decided from the read
+      // above. Decided again on the locked row: a booking reserved (and maybe
+      // approved) since then keeps the dates and custodian it was approved for.
+      if (booking.status === BookingStatus.DRAFT) {
+        const lockedStatus = await lockBookingForStatusCheck(
+          tx,
+          booking.id,
+          organizationId
+        );
+        if (lockedStatus !== BookingStatus.DRAFT) {
+          throw new ShelfError({
+            cause: null,
+            title: "Update failed",
+            message:
+              "This booking changed while you were editing it. Reload the page and try again.",
+            additionalData: { bookingId: booking.id, lockedStatus },
+            label,
+            status: 409,
+            shouldBeCaptured: false,
+          });
+        }
+      }
+
+      return tx.booking.update({
+        // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: booking id already org-checked via findUniqueOrThrow({where:{id,organizationId}}) above; this is the write on that same proven id
+        where: { id: booking.id },
+        data: dataToUpdate,
+      });
     });
 
     // BOOKING ACTIVITY LOG: Create separate notes for each change
@@ -1778,9 +2001,9 @@ export async function updateBasicBooking({
       await createSystemBookingNote({
         bookingId: booking.id,
         organizationId,
-        content: `${userLink} changed booking name from **${stripMarkdocDelimiters(
+        content: `${userLink} changed booking name from ${wrapNameForNote(
           booking.name
-        )}** to **${stripMarkdocDelimiters(name)}**.`,
+        )} to ${wrapNameForNote(name)}.`,
       });
       changes.push(`Booking name changed from "${booking.name}" to "${name}"`);
     }
@@ -1959,8 +2182,8 @@ export async function updateBasicBooking({
 
     if (JSON.stringify(oldTagIds) !== JSON.stringify(newTagIds)) {
       // Get tag names for better readability
-      // Tag names are free-form user input and land in Markdoc-rendered note
-      // content as literal text, so strip tag delimiters from each.
+      // Tag names are free-form user input: each is stripped of Markdoc
+      // delimiters here, and the note puts each list inside a `name` tag.
       const oldTagNames =
         booking.tags
           .map((tag) => stripMarkdocDelimiters(tag.name))
@@ -1978,7 +2201,9 @@ export async function updateBasicBooking({
       await createSystemBookingNote({
         bookingId: booking.id,
         organizationId,
-        content: `${userLink} changed booking tags from **${oldTagNames}** to **${newTagNames}**.`,
+        content: `${userLink} changed booking tags from ${wrapNameForNote(
+          oldTagNames
+        )} to ${wrapNameForNote(newTagNames)}.`,
       });
       changes.push(`Tags changed from "${oldTagNames}" to "${newTagNames}"`);
     }
@@ -2128,6 +2353,9 @@ async function assertKitsNotBookedElsewhere(
 
 /**
  * Changes the status of a booking to RESERVED
+ *
+ * The custodian user is read from the `custodianTeamMemberId` row in this
+ * organization, never taken from the caller.
  */
 export async function reserveBooking({
   id,
@@ -2135,13 +2363,14 @@ export async function reserveBooking({
   from,
   to,
   custodianTeamMemberId,
-  custodianUserId,
   description,
   organizationId,
   hints,
   alertsOrgOnReservation,
+  actorApprovalSetting,
   tags,
   userId,
+  seesAllBookings = false,
 }: Partial<
   Pick<
     Booking,
@@ -2150,7 +2379,6 @@ export async function reserveBooking({
     | "from"
     | "to"
     | "custodianTeamMemberId"
-    | "custodianUserId"
     | "description"
     | "organizationId"
   >
@@ -2162,8 +2390,20 @@ export async function reserveBooking({
      * caller's `notifications.reservationAlertsAdmins`.
      */
     alertsOrgOnReservation: boolean;
+    /**
+     * The reserving member's `access.policy.bookings.approvalSetting`. Decides
+     * whether this reservation lands as a request: Base and Self service each
+     * have their own approval switch, everyone else reserves approved.
+     * Required so that no caller reserves approved by leaving it out.
+     */
+    actorApprovalSetting: RolePolicy["bookings"]["approvalSetting"] | null;
     tags: { id: string }[];
     userId?: User["id"];
+    /**
+     * The caller's `access.bookings.seeAll`. A model-pool refusal names other
+     * members' bookings only when it is true; absent means they stay unnamed.
+     */
+    seesAllBookings?: boolean;
   }) {
   try {
     const bookingFound = await db.booking
@@ -2299,7 +2539,7 @@ export async function reserveBooking({
     }
 
     /** Make sure that the start date is in future */
-    if (from && isBefore(from, new Date())) {
+    if (isBefore(from, new Date())) {
       throw new ShelfError({
         cause: null,
         label,
@@ -2310,7 +2550,7 @@ export async function reserveBooking({
     }
 
     /** Make sure that the end date is after startDate */
-    if (to && isBefore(to, from)) {
+    if (isBefore(to, from)) {
       throw new ShelfError({
         cause: null,
         label,
@@ -2328,6 +2568,27 @@ export async function reserveBooking({
       await assertTagsBelongToOrg({ tagIds, organizationId });
     }
 
+    /**
+     * Approval: when the workspace requires it for the actor's role, a
+     * reservation made by a BASE / SELF_SERVICE user goes into RESERVED as a pending request
+     * (`approvedAt: null`) and an admin must approve it before checkout.
+     * Every other reservation is self-approved in the same write, so
+     * `approvedAt` is populated on all post-feature reservations and the
+     * pending derivation never misfires. Both fields are written explicitly
+     * (not left undefined) so re-reserving a reverted booking resets any
+     * earlier approval.
+     */
+    const approvalSettings = await db.bookingSettings.findUnique({
+      where: { organizationId },
+      select: BOOKING_APPROVAL_SWITCHES_SELECT,
+    });
+    // Each requesting role has its own switch (Base, Self service), both off
+    // by default. Everyone else reserves approved.
+    const needsApproval = roleReservesAsRequest({
+      approvalSetting: actorApprovalSetting,
+      settings: approvalSettings,
+    });
+
     const dataToUpdate: Prisma.BookingUpdateInput = {
       status: BookingStatus.RESERVED,
       name,
@@ -2336,6 +2597,11 @@ export async function reserveBooking({
         set: [],
         connect: tags,
       },
+      approvedAt: needsApproval ? null : new Date(),
+      approvedBy:
+        needsApproval || !userId
+          ? { disconnect: true }
+          : { connect: { id: userId } },
     };
 
     dataToUpdate.from = from;
@@ -2353,7 +2619,7 @@ export async function reserveBooking({
       // SECURITY (cross-org IDOR): custodianTeamMemberId comes from form input.
       // Prove the team member belongs to this booking's organization before
       // connecting it, mirroring updateBasicBooking / createBooking.
-      await assertTeamMemberBelongsToOrg({
+      const custodian = await assertTeamMemberBelongsToOrg({
         teamMemberId: custodianTeamMemberId,
         organizationId,
       });
@@ -2363,18 +2629,19 @@ export async function reserveBooking({
       };
 
       /**
-       * If a userId is passed, meaning the team member is connected to a user, we connct to it.
-       * This will override the value if there were any previous custodians`
+       * The custodian user is the one linked to the team member row, never a
+       * request value, so a request cannot pair one member with another
+       * member's user. A member linked to a user connects it, replacing any
+       * previous custodian user.
        */
-      if (custodianUserId) {
-        // SECURITY (cross-org IDOR): custodianUserId is request input; a valid
-        // team member does not prove the paired user is in this org.
+      if (custodian.userId) {
+        // A member whose user has left the workspace must not link that user.
         await assertUserBelongsToOrg({
-          userId: custodianUserId,
+          userId: custodian.userId,
           organizationId,
         });
         dataToUpdate.custodianUser = {
-          connect: { id: custodianUserId },
+          connect: { id: custodian.userId },
         };
       } else if (bookingFound.custodianUserId) {
         /**
@@ -2421,10 +2688,10 @@ export async function reserveBooking({
      * unique asset id, since both compete for the same physical pool.
      *
      * Mirrors `checkoutBookingWritesWithinTx`'s pattern: lock every unique
-     * QT asset via `lockAssetForQuantityUpdate` (serializing concurrent
-     * writers on the same asset) before reading availability, all inside
-     * the SAME transaction as the status write, so the read-then-decide
-     * can't race a sibling reservation/checkout/quantity-adjustment.
+     * QT asset via `lockEveryAssetForQuantityUpdate` (one statement,
+     * serializing concurrent writers on the same assets) before reading
+     * availability, all inside the SAME transaction as the status write,
+     * so the read-then-decide can't race a sibling reservation/checkout/quantity-adjustment.
      */
     // Only STANDALONE (free-pool) slices are validated against `bookable`.
     // Kit-driven slices (`assetKitId != null`) draw from their kit's own
@@ -2440,7 +2707,32 @@ export async function reserveBooking({
       new Set(qtyTrackedBookingAssets.map((ba) => ba.asset.id))
     );
 
+    // The guards below lock and measure every quantity-tracked asset and
+    // every model on the booking, so the body grows with the booking. They
+    // must stay inside the transaction that flips the status, which needs
+    // the long budget rather than Prisma's five-second default.
     const updatedBooking = await db.$transaction(async (tx) => {
+      // The booking row first, before any asset lock below: every path that
+      // changes a booking's items or amounts takes the booking row first, the
+      // order a check-out uses, so two of them cannot wait on each other.
+      const lockedStatus = await lockBookingForStatusCheck(
+        tx,
+        id,
+        organizationId
+      );
+      // Decided again on the locked row: a reservation or check-out that
+      // committed since the read above must not be overwritten by this one.
+      if (lockedStatus !== BookingStatus.DRAFT) {
+        throw new ShelfError({
+          cause: null,
+          label,
+          status: 400,
+          shouldBeCaptured: false,
+          message: `This booking is already ${lockedStatus.toLowerCase()}. Only DRAFT bookings can be reserved.`,
+          additionalData: { bookingId: id, status: lockedStatus },
+        });
+      }
+
       /**
        * Eligibility, re-read through `tx` immediately before the status write.
        *
@@ -2515,13 +2807,15 @@ export async function reserveBooking({
           );
         }
 
-        // Acquire locks in a deterministic (sorted) global order so two
-        // concurrent transactions touching the same assets can never deadlock
-        // by locking them in opposite orders. Mirrors `updateBookingAssets`
-        // and the checkout guard.
-        for (const assetId of [...uniqueQtyTrackedAssetIds].sort()) {
-          await lockAssetForQuantityUpdate(tx, assetId, organizationId);
-        }
+        // One statement locks every asset in a deterministic (sorted) global
+        // order, so two concurrent transactions touching the same assets can
+        // never deadlock by locking them in opposite orders. Mirrors
+        // `updateBookingAssets` and the checkout guard.
+        await lockEveryAssetForQuantityUpdate(
+          tx,
+          uniqueQtyTrackedAssetIds,
+          organizationId
+        );
 
         await assertAssetQuantitiesAvailable(
           uniqueQtyTrackedAssetIds.map((assetId) => ({
@@ -2575,6 +2869,9 @@ export async function reserveBooking({
           .map((asset) => asset.assetModelId)
           .filter((assetModelId): assetModelId is string => !!assetModelId),
         tx,
+        hints,
+        userId,
+        revealOtherBookings: seesAllBookings,
       });
 
       /**
@@ -2591,6 +2888,9 @@ export async function reserveBooking({
         from,
         to,
         tx,
+        hints,
+        userId,
+        revealOtherBookings: seesAllBookings,
       });
 
       return tx.booking.update({
@@ -2598,7 +2898,7 @@ export async function reserveBooking({
         where: { id: bookingFound.id },
         data: dataToUpdate,
       });
-    });
+    }, LONG_TRANSACTION_OPTIONS);
 
     /** Calculate the time difference between the booking.to and the current time */
     const { hours } = calcTimeDifference(updatedBooking.from!, new Date());
@@ -2661,11 +2961,19 @@ export async function reserveBooking({
       }
     }
 
-    // Resolve notification recipients and send emails.
-    // Forwarded so the broadcast fires only for reservations whose maker's
-    // role triggers it.
+    // The notifications read the booking as reserved: a reservation can change
+    // the custodian and the dates, and `bookingFound` still holds the draft's.
+    // Read after the commit so the transaction stays short, and kept apart
+    // from the return value, which callers may send to the browser.
+    const reservedBooking = await db.booking.findUniqueOrThrow({
+      where: { id: updatedBooking.id, organizationId },
+      include: BOOKING_INCLUDE_FOR_RESERVATION_EMAIL,
+    });
+
+    // Resolve notification recipients and send emails. Forwarded so the
+    // broadcast fires only for reservations whose maker's role triggers it.
     const recipients = await getBookingNotificationRecipients({
-      booking: bookingFound,
+      booking: reservedBooking,
       eventType: "RESERVATION",
       organizationId,
       editorUserId: userId,
@@ -2673,16 +2981,16 @@ export async function reserveBooking({
     });
 
     if (recipients.length > 0) {
-      const custodian = bookingFound?.custodianUser
-        ? resolveUserDisplayName(bookingFound.custodianUser)
-        : bookingFound.custodianTeamMember?.name ?? "";
+      const custodian = reservedBooking.custodianUser
+        ? resolveUserDisplayName(reservedBooking.custodianUser)
+        : reservedBooking.custodianTeamMember?.name ?? "";
 
       // Only forward outstanding requests so the email doesn't render
       // fulfilled historical rows. `fulfilledAt
       // IS NULL` is the canonical outstanding filter in the new schema;
       // each row shows the STILL-PENDING unit count
       // (`quantity - fulfilledQuantity`).
-      const outstandingModelRequests = bookingFound.modelRequests
+      const outstandingModelRequests = reservedBooking.modelRequests
         .filter((req) => req.fulfilledAt === null)
         .map((req) => ({
           quantity: req.quantity - req.fulfilledQuantity,
@@ -2695,37 +3003,59 @@ export async function reserveBooking({
       });
 
       await sendBookingEmailToAllRecipients({
+        // Recipients were resolved as a RESERVATION (the broadcast fires);
+        // the subject and push tell a pending request apart from a reserved
+        // booking.
+        eventType: needsApproval ? "REQUEST_RECEIVED" : "RESERVATION",
         recipients,
-        booking: bookingFound,
-        subject: `✅ Booking reserved (${bookingFound.name}) - shelf.nu`,
+        booking: reservedBooking,
         buildText: (textArgs) =>
-          assetReservedEmailContent({
+          (needsApproval
+            ? bookingRequestReceivedEmailContent
+            : assetReservedEmailContent)({
             ...textArgs,
-            bookingName: bookingFound.name,
-            assetsCount: bookingFound._count.bookingAssets,
+            bookingName: reservedBooking.name,
+            assetsCount: reservedBooking._count.bookingAssets,
             custodian,
             from,
             to,
-            bookingId: bookingFound.id,
-            customEmailFooter: bookingFound.organization.customEmailFooter,
+            bookingId: reservedBooking.id,
+            customEmailFooter: reservedBooking.organization.customEmailFooter,
             modelRequests: outstandingModelRequests,
           }),
-        buildHeading: () => `Booking reservation for ${custodian}`,
+        buildHeading: () =>
+          needsApproval
+            ? `Booking request for ${custodian}, waiting for approval`
+            : `Booking reservation for ${custodian}`,
         hints,
         actor,
+        actorUserId: userId,
         templateProps: {
-          assets: bookingFound.bookingAssets,
+          assets: reservedBooking.bookingAssets,
           // Forward any outstanding `BookingModelRequest` rows so the
           // reservation email can render a "Requested models" section.
           // The include widening on
           // `BOOKING_INCLUDE_FOR_RESERVATION_EMAIL` guarantees
           // `modelRequests` is present on the loaded booking.
-          modelRequests: bookingFound.modelRequests,
+          modelRequests: reservedBooking.modelRequests,
         },
       });
     }
 
-    // Add activity log for status change to RESERVED
+    // A reservation that replaces the draft's custodian tells the replaced
+    // custodian, as a booking update does.
+    if (
+      bookingFound.custodianUserId &&
+      bookingFound.custodianUserId !== reservedBooking.custodianUserId
+    ) {
+      sendBookingPushToReplacedCustodian({
+        booking: reservedBooking,
+        replacedCustodianUserId: bookingFound.custodianUserId,
+        actorUserId: userId,
+      });
+    }
+
+    // Add activity log for status change to RESERVED, or to a request
     await createStatusTransitionNote({
       bookingId: updatedBooking.id,
       organizationId,
@@ -2733,6 +3063,7 @@ export async function reserveBooking({
       toStatus: updatedBooking.status,
       userId,
       custodianUserId: updatedBooking.custodianUserId || undefined,
+      toPendingApproval: needsApproval,
     });
 
     return updatedBooking;
@@ -2767,11 +3098,14 @@ export async function reserveBooking({
  *   a non-null `to`
  * @param hints - Client hints forwarded to the scheduled jobs and email
  * @param organizationId - Booking's organization (for recipient resolution)
+ * @param actorUserId - The user who checked the booking out; an immediate
+ *   reminder emails them but does not push them about their own checkout
  */
 async function scheduleCheckinReminderForBooking(
   booking: { id: string; to: Date | null },
   hints: ClientHint,
-  organizationId: string
+  organizationId: string,
+  actorUserId: string | undefined
 ) {
   const effectiveTo = booking.to;
   if (!effectiveTo) {
@@ -2801,7 +3135,8 @@ async function scheduleCheckinReminderForBooking(
       bookingForEmail,
       bookingForEmail._count.bookingAssets,
       hints,
-      organizationId
+      organizationId,
+      { actorUserId }
     );
 
     const when = new Date(effectiveTo);
@@ -2972,6 +3307,122 @@ async function readFullCheckoutDepartures(
 }
 
 /**
+ * Refuses a check-out of a pending reservation request before anything is
+ * written. Approving and checking out are two steps: a pending request is
+ * never checked out, by anyone, approvers included. An approver approves it
+ * first (`approveBooking`, which checks the request version they saw).
+ *
+ * Every check-out decides this again inside its own transaction, under the
+ * booking row lock (`assertRequestApprovedWithinTx`). This preflight is for
+ * the flows that commit other writes first, such as assigning scanned units
+ * before checking them out, so a refused request leaves nothing changed.
+ *
+ * It is the same gate as `assertRequestApprovedWithinTx`, read through `db`
+ * with no acting user, so the two can never disagree about what is pending.
+ *
+ * @param args.bookingId - The booking about to be checked out
+ * @param args.organizationId - Its workspace
+ * @throws {ShelfError} 404 when the booking is not in the workspace
+ * @throws {ShelfError} 400 when the booking is a pending request
+ */
+export async function assertRequestMayBeCheckedOut({
+  bookingId,
+  organizationId,
+}: {
+  bookingId: Booking["id"];
+  organizationId: Organization["id"];
+}): Promise<void> {
+  await assertRequestApprovedWithinTx(db, {
+    bookingId,
+    organizationId,
+    actorUserId: null,
+  });
+}
+
+/**
+ * The approval gate every check-out runs inside its transaction, after the
+ * booking row lock, and every write a check-out commits on its own before it
+ * (the scanned-only fulfil steps): a pending request is refused for everyone,
+ * so a request that became pending again after a preflight leaves nothing
+ * changed. A draft
+ * checked out straight away is refused for a member whose own reservation
+ * would be a request. The reads go through `tx`, so a revert that cleared the
+ * approval after the caller's pre-transaction read is seen here.
+ *
+ * @param tx - Prisma transaction client holding the booking row lock
+ * @param args.bookingId - Booking being checked out
+ * @param args.organizationId - The booking's organization
+ * @param args.actorUserId - The acting user; a scheduler-driven check-out has none
+ * @throws {ShelfError} 404 when the booking is gone
+ * @throws {ShelfError} 400 when the booking is a pending request, or a draft
+ *   the actor would have to request
+ */
+export async function assertRequestApprovedWithinTx(
+  tx: Pick<typeof db, "booking" | "bookingSettings" | "userOrganization">,
+  {
+    bookingId,
+    organizationId,
+    actorUserId,
+  }: {
+    bookingId: Booking["id"];
+    organizationId: Organization["id"];
+    actorUserId: User["id"] | null | undefined;
+  }
+): Promise<void> {
+  const approvalSwitches = await tx.bookingSettings.findUnique({
+    where: { organizationId },
+    select: BOOKING_APPROVAL_SWITCHES_SELECT,
+  });
+  if (!isBookingApprovalEnabled(approvalSwitches)) return;
+
+  const approvalRow = await tx.booking.findUnique({
+    where: { id: bookingId, organizationId },
+    select: { status: true, approvedAt: true },
+  });
+  if (!approvalRow) {
+    throw new ShelfError({
+      cause: null,
+      message: "Booking not found",
+      additionalData: { bookingId, organizationId },
+      label,
+      status: 404,
+    });
+  }
+  // A draft checked out straight away skips the reservation, and with it the
+  // request: refused for a member whose own reservation would be one.
+  if (approvalRow.status === BookingStatus.DRAFT) {
+    if (
+      actorUserId &&
+      (await actorReservesAsRequest({
+        actorUserId,
+        organizationId,
+        settings: approvalSwitches,
+        client: tx,
+      }))
+    ) {
+      throw new ShelfError({
+        cause: null,
+        title: "Approval required",
+        message:
+          "Reserve this booking first: your reservation is sent as a request, and an administrator or manager needs to approve it before the equipment can be checked out.",
+        additionalData: { bookingId, status: approvalRow.status },
+        label,
+        status: 400,
+        shouldBeCaptured: false,
+      });
+    }
+    return;
+  }
+
+  assertBookingIsApproved({
+    status: approvalRow.status,
+    approvedAt: approvalRow.approvedAt ?? null,
+    requireBookingApproval: true,
+    bookingId,
+  });
+}
+
+/**
  * Transaction-body helper shared by {@link checkoutBooking} and
  * {@link fulfilModelRequestsAndCheckout}.
  *
@@ -3006,7 +3457,14 @@ async function readFullCheckoutDepartures(
  * @param args.dataToUpdate - Pre-computed update payload for the booking row (status, optional from/originalFrom)
  * @param args.kitIds - Kits to flip to `CHECKED_OUT`
  * @param args.hasKits - Whether the kit update should fire
+ * @param args.hints - Acting user's locale and time zone, for the day a pool refusal names
+ * @param args.revealOtherBookings - Whether a pool refusal may name other members' bookings
+ * @returns `departedSlices`: every slice whose units left in this call, each
+ *   with its asset, read before the stamps made them indistinguishable from
+ *   slices an earlier batch sent out. Callers name these assets in the
+ *   post-commit "checked out" line.
  * @throws {ShelfError} 400 when the booking holds no items to check out
+ * @throws {ShelfError} 400 when the booking is a pending request
  * @throws {ShelfError} 400 when any QUANTITY_TRACKED asset lacks sufficient pool availability
  * @throws {ShelfError} 400 when a DRAFT booking's outstanding model reservations no longer fit
  */
@@ -3027,9 +3485,18 @@ async function checkoutBookingWritesWithinTx(
     to,
     checkedOutById,
     sourceLocations,
+    hints,
+    revealOtherBookings = false,
   }: {
     bookingId: Booking["id"];
     organizationId: Booking["organizationId"];
+    /** Acting user's locale and time zone, for the day a pool refusal names. */
+    hints?: ClientHint;
+    /**
+     * The acting user's `access.bookings.seeAll`. A model-pool refusal names
+     * other members' bookings only when it is true.
+     */
+    revealOtherBookings?: boolean;
     /**
      * The booking's status as this transaction holds it, before the flip below.
      * Read under the booking's row lock, because it decides whether the
@@ -3073,7 +3540,7 @@ async function checkoutBookingWritesWithinTx(
      */
     sourceLocations?: SourceLocationSubmission;
   }
-) {
+): Promise<{ departedSlices: Array<{ id: string; assetId: string }> }> {
   /**
    * A check-out sends at least one item out. `bookingAssetIds` is read after
    * any scan in the same transaction has landed, so a reservation-only booking
@@ -3090,6 +3557,15 @@ async function checkoutBookingWritesWithinTx(
       additionalData: { bookingId },
     });
   }
+
+  // Approval gate under the row lock: a pending request must not reach
+  // ONGOING through either full check-out path, whatever the pre-transaction
+  // reads said.
+  await assertRequestApprovedWithinTx(tx, {
+    bookingId,
+    organizationId,
+    actorUserId: checkedOutById,
+  });
 
   // In the transaction that stamps the kits, so a kit put in custody or taken
   // out elsewhere since the caller's read is still refused.
@@ -3240,6 +3716,9 @@ async function checkoutBookingWritesWithinTx(
       to,
       action: "check out booking",
       tx,
+      hints,
+      userId: checkedOutById ?? undefined,
+      revealOtherBookings,
     });
   }
 
@@ -3415,22 +3894,165 @@ async function checkoutBookingWritesWithinTx(
       data: { status: KitStatus.CHECKED_OUT },
     });
   }
+
+  // Whole departures plus the residue of slices an earlier scan sent out only
+  // partly: units of both left in this call. A slice can be in both lists.
+  const departedSlices = new Map<string, { id: string; assetId: string }>();
+  for (const slice of [...departingSlices, ...checkoutTopUps]) {
+    departedSlices.set(slice.id, { id: slice.id, assetId: slice.assetId });
+  }
+  return { departedSlices: [...departedSlices.values()] };
+}
+
+/**
+ * The lines {@link createWholeBookingAssetNotes} writes, each built from the
+ * wrapped actor, the wrapped booking link and the method clause.
+ *
+ * "completed check-in" is the line of a partial check-in whose batch returns
+ * the last items still out, whether it completes the booking itself or hands
+ * over to {@link checkinBooking}.
+ */
+const WHOLE_BOOKING_ASSET_LINES = {
+  "checked out": (actor: string, bookingLink: string, methodClause: string) =>
+    `${actor} checked out asset with ${bookingLink}${methodClause}.`,
+  "checked in": (actor: string, bookingLink: string, methodClause: string) =>
+    `${actor} checked in asset with ${bookingLink}${methodClause}.`,
+  "completed check-in": (
+    actor: string,
+    bookingLink: string,
+    methodClause: string
+  ) =>
+    `${actor} checked in the last items still out on ${bookingLink}${methodClause}, which completed the booking.`,
+} as const;
+
+/**
+ * Writes the line an asset's activity shows when a whole-booking check-out or
+ * check-in moves it: "<user> checked out asset with <booking> (scanned on the
+ * phone)."
+ *
+ * {@link checkoutBooking}, {@link fulfilModelRequestsAndCheckout} and
+ * {@link checkinBooking} call it themselves, so every route that sends a whole
+ * booking out or brings it back (the one-click button on the web or the phone,
+ * a scan or select batch that covers the whole booking, the fulfil scanner)
+ * leaves the same line on each asset, once.
+ *
+ * Each asset's method is resolved over its own slices, so a batch that scanned
+ * one asset and ticked another says so per asset. Assets whose lines read the
+ * same are written in one call.
+ *
+ * A failure is logged, not thrown: the check-out or check-in has committed,
+ * and a caller such as the delegated scan batch still has writes to make after
+ * the service returns.
+ *
+ * @param args.line - Which line to write, see {@link WHOLE_BOOKING_ASSET_LINES}
+ * @param args.booking - The booking the assets moved with, for the link
+ * @param args.organizationId - Workspace scope for the note write
+ * @param args.userId - The acting user, named in the line
+ * @param args.actor - The acting user already wrapped for a note, when the
+ *   caller has read them; read here otherwise
+ * @param args.provenance - How and from where the batch was made
+ * @param args.unscannedSliceIds - Slices that moved with a scan batch without
+ *   being scanned themselves; an asset with one of them gets no method said
+ * @param args.slices - The slices that moved, each with its asset; an asset
+ *   with several slices gets one line
+ */
+async function createWholeBookingAssetNotes({
+  line,
+  booking,
+  organizationId,
+  userId,
+  actor: wrappedActor,
+  provenance,
+  unscannedSliceIds,
+  slices,
+}: {
+  line: keyof typeof WHOLE_BOOKING_ASSET_LINES;
+  booking: { id: string; name: string };
+  organizationId: string;
+  userId: string;
+  actor?: string;
+  provenance?: BookingMethodProvenance;
+  unscannedSliceIds?: ReadonlySet<string>;
+  slices: ReadonlyArray<{ id: string; assetId: string }>;
+}): Promise<void> {
+  if (slices.length === 0) return;
+
+  try {
+    const sliceIdsByAssetId = new Map<string, string[]>();
+    for (const slice of slices) {
+      const sliceIds = sliceIdsByAssetId.get(slice.assetId);
+      if (sliceIds) sliceIds.push(slice.id);
+      else sliceIdsByAssetId.set(slice.assetId, [slice.id]);
+    }
+
+    const assetIdsByClause = new Map<string, string[]>();
+    for (const [assetId, sliceIds] of sliceIdsByAssetId) {
+      // A slice the scan did not name went out unscanned: its asset's line
+      // must not claim the batch's method for it.
+      const assetProvenance =
+        provenance && sliceIds.some((id) => unscannedSliceIds?.has(id))
+          ? { ...provenance, method: null }
+          : provenance;
+      const clause = bookingMethodClause(assetProvenance, sliceIds);
+      const assetIds = assetIdsByClause.get(clause);
+      if (assetIds) assetIds.push(assetId);
+      else assetIdsByClause.set(clause, [assetId]);
+    }
+
+    const actor =
+      wrappedActor ??
+      wrapUserLinkForNote({
+        ...(await getUserByID(userId, {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            displayName: true,
+          } satisfies Prisma.UserSelect,
+        })),
+        id: userId,
+      });
+    const bookingLink = wrapLinkForNote(
+      `/bookings/${booking.id}`,
+      booking.name
+    );
+
+    for (const [clause, assetIds] of assetIdsByClause) {
+      await createNotes({
+        content: WHOLE_BOOKING_ASSET_LINES[line](actor, bookingLink, clause),
+        type: "UPDATE",
+        userId,
+        assetIds,
+        organizationId,
+      });
+    }
+  } catch (cause) {
+    Logger.error(
+      new ShelfError({
+        cause,
+        message: `Failed to write the "${line}" asset notes`,
+        label,
+        additionalData: { bookingId: booking.id, userId },
+      })
+    );
+  }
 }
 
 /**
  * Post-commit side-effects shared by {@link checkoutBooking} and
  * {@link fulfilModelRequestsAndCheckout}.
  *
- * These operations MUST run after the checkout transaction has committed
- * — they touch external systems (scheduler) and write notes that should
+ * These operations MUST run after the checkout transaction has committed:
+ * they touch external systems (scheduler) and write notes that should
  * reflect the post-commit truth.
  *
  *   1. Writes the RESERVED → ONGOING/OVERDUE status transition note.
- *   2. Cancels any outstanding scheduler job for the booking.
- *   3. Either sends the check-in reminder now (if under an hour to
+ *   2. Writes each departed asset's "checked out asset with" line.
+ *   3. Cancels any outstanding scheduler job for the booking.
+ *   4. Either sends the check-in reminder now (if under an hour to
  *      booking.to) + schedules the overdue handler, or schedules the
  *      check-in reminder for ~1h before booking.to.
- *   4. Hydrates and returns the full booking payload.
+ *   5. Hydrates and returns the full booking payload.
  *
  * @returns The hydrated booking row with reservation-email includes.
  */
@@ -3442,8 +4064,11 @@ async function runCheckoutSideEffects({
   hints,
   organizationId,
   isExpired,
+  rescheduled,
   provenance,
   bookingSliceIds,
+  departedSlices,
+  unscannedSliceIds,
 }: {
   bookingFound: BookingForEmail;
   userId?: string;
@@ -3452,6 +4077,8 @@ async function runCheckoutSideEffects({
   hints: ClientHint;
   organizationId: Booking["organizationId"];
   isExpired: boolean;
+  /** The dates a reschedule moved, when the check-out committed one. */
+  rescheduled?: RescheduledDates | null;
   /** How the check-out was made, for the activity line; see {@link checkoutBooking}. */
   provenance?: BookingMethodProvenance;
   /**
@@ -3460,10 +4087,20 @@ async function runCheckoutSideEffects({
    * the two. The one-click actions pass none.
    */
   bookingSliceIds?: readonly BatchSliceId[];
+  /**
+   * The slices that left in this check-out, as
+   * {@link checkoutBookingWritesWithinTx} returns them. Only their assets get
+   * a "checked out asset with" line: a slice already out stays silent.
+   */
+  departedSlices: ReadonlyArray<{ id: string; assetId: string }>;
+  /**
+   * Slices that went out with a scan batch the scan did not name. The
+   * booking's line then says no method, and neither does the line of an asset
+   * holding one of them.
+   */
+  unscannedSliceIds?: ReadonlySet<string>;
 }) {
-  // Create status transition note. `organizationId` is required by
-  // the hardened signature merged from `main` (cross-org safety
-  // — every booking-note write must be scoped).
+  // Every booking-note write is scoped to the workspace.
   if (userId) {
     await createStatusTransitionNote({
       bookingId: bookingFound.id,
@@ -3472,8 +4109,31 @@ async function runCheckoutSideEffects({
       toStatus: effectiveStatus,
       userId,
       custodianUserId: bookingFound.custodianUserId || undefined,
-      methodClause: bookingMethodClause(provenance, bookingSliceIds),
+      methodClause: bookingMethodClause(
+        provenance && unscannedSliceIds?.size
+          ? { ...provenance, method: null }
+          : provenance,
+        bookingSliceIds
+      ),
     });
+
+    await createWholeBookingAssetNotes({
+      line: "checked out",
+      booking: bookingFound,
+      organizationId,
+      userId,
+      provenance,
+      unscannedSliceIds,
+      slices: departedSlices,
+    });
+    if (rescheduled) {
+      await recordRescheduledWindow({
+        bookingId: bookingFound.id,
+        organizationId,
+        userId,
+        dates: rescheduled,
+      });
+    }
   }
 
   /** We cancel just in case there is something pending */
@@ -3496,7 +4156,8 @@ async function runCheckoutSideEffects({
   await scheduleCheckinReminderForBooking(
     { id: bookingFound.id, to: effectiveTo ?? null },
     hints,
-    organizationId
+    organizationId,
+    userId
   );
 
   /** Hydrate the full booking with relations for the return payload only. */
@@ -3507,19 +4168,246 @@ async function runCheckoutSideEffects({
   });
 }
 
+/**
+ * The window a check-out validates and commits.
+ *
+ * Normally the booking's own stored dates. When an expired reservation is
+ * checked out "with a new end date", it is the shifted window instead, so
+ * every window-scoped guard (conflicts, kit holds, the pool availability
+ * read) judges the dates the booking is about to hold rather than a window
+ * that ended weeks ago and overlaps nothing.
+ */
+type CheckoutWindow = { from: Booking["from"]; to: Booking["to"] };
+
+/**
+ * Writes a rescheduled window onto a booking update. The window becomes the
+ * plan: `originalFrom`/`originalTo` move with it, because the reservation it
+ * replaces was never executed and the operator and custodian are agreeing to
+ * this period at the counter. Compliance and the check-in receipt then
+ * measure the return against the period the gear actually went out for. The
+ * replaced period is kept on the activity trail, not on the row: the
+ * `BOOKING_DATES_CHANGED` events commit with the check-out, and the note
+ * follows ({@link recordRescheduledWindow}).
+ *
+ * @param data - The update the check-out is about to commit
+ * @param window - The window to commit, or null when nothing moves
+ */
+function applyRescheduledWindow(
+  data: Prisma.BookingUpdateInput,
+  window: { from: Date; to: Date } | null
+) {
+  if (!window) return;
+  data.originalFrom = window.from;
+  data.originalTo = window.to;
+  data.from = window.from;
+  data.to = window.to;
+}
+
+/**
+ * The gate every first check-out of a RESERVED booking passes: what to do
+ * when the reservation's end date is already behind us.
+ *
+ * Checking such a reservation out lands it in OVERDUE, with no reminders and
+ * a compliance report that measures the return against an end date that
+ * passed before the gear left. That outcome is a choice the operator makes,
+ * never a default, the twin of the early-check-out prompt:
+ *
+ * - no choice, or the early-check-out value → 400. The web dialog asks; the
+ *   phone routes pass `without-adjusted-date`.
+ * - `without-adjusted-date` → `isExpired: true`: OVERDUE on the click.
+ * - `with-new-end-date` → the window moves to start now (minute-aligned)
+ *   and end at `newEndDate`, which the route has already validated against
+ *   the workspace's booking rules. The booking lands ONGOING with its
+ *   reminders. Only the full check-out may take this branch
+ *   (`allowReschedule`): it is a new reservation over the new window, and
+ *   the full check-out is the one path that judges every asset, kit, pool
+ *   and model unit of the booking against it. A scan or a selected batch
+ *   refuses it and points at the header's Check out.
+ *
+ * Expiry keys on `to` alone (`isBookingExpired`); a late pickup whose end is
+ * still ahead is a normal check-out. A booking that is no longer RESERVED
+ * is never expired here: OVERDUE is its own state, and a DRAFT check-out
+ * stays what it is.
+ *
+ * @param args.status - The booking's stored status, when the caller has it
+ * @param args.from - The booking's stored start
+ * @param args.to - The booking's stored end
+ * @param args.intentChoice - The operator's answer, when the caller asked
+ * @param args.newEndDate - The validated end the operator picked
+ * @param args.allowReschedule - Whether this path may commit a new window
+ * @returns Whether the check-out lands in OVERDUE, and the window it commits
+ *   when it is a reschedule
+ * @throws {ShelfError} 400 when the reservation is expired and no usable
+ *   choice was made, when a reschedule is asked of a path that cannot
+ *   commit one, or when the picked end is not after the check-out moment
+ */
+export function resolveExpiredCheckoutState({
+  status,
+  from,
+  to,
+  intentChoice,
+  newEndDate,
+  allowReschedule = true,
+}: {
+  status?: BookingStatus;
+  from: Date | null;
+  to: Date | null;
+  intentChoice?: CheckoutIntentEnum;
+  newEndDate?: Date | null;
+  allowReschedule?: boolean;
+}): {
+  /** `true` → the booking lands in OVERDUE and nothing is scheduled. */
+  isExpired: boolean;
+  /** The window to commit; set only on a reschedule. */
+  rescheduledWindow: { from: Date; to: Date } | null;
+} {
+  const notExpired = { isExpired: false, rescheduledWindow: null };
+  if (status !== undefined && status !== BookingStatus.RESERVED) {
+    return notExpired;
+  }
+  if (!to || !isBookingExpired({ to })) return notExpired;
+
+  if (intentChoice === CheckoutIntentEnum["without-adjusted-date"]) {
+    return { isExpired: true, rescheduledWindow: null };
+  }
+
+  if (intentChoice === CheckoutIntentEnum["with-new-end-date"]) {
+    if (!allowReschedule) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        status: 400,
+        shouldBeCaptured: false,
+        title: "Check out the whole booking to pick a new end date",
+        message:
+          "A new end date applies to the whole booking. Use Check out on the booking page, or check these items out as overdue.",
+        additionalData: { reason: "expired-reservation-checkout" },
+      });
+    }
+
+    const newFrom = DateTime.now().startOf("minute").toJSDate();
+    const plannedLengthMs = from
+      ? Math.max(to.getTime() - from.getTime(), 0)
+      : 0;
+    const newTo = newEndDate ?? new Date(newFrom.getTime() + plannedLengthMs);
+
+    if (newTo.getTime() <= newFrom.getTime()) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        status: 400,
+        shouldBeCaptured: false,
+        title: "End date must be later",
+        message: "The new end date has to be after the check-out time.",
+        additionalData: { reason: "expired-reservation-checkout" },
+      });
+    }
+
+    return {
+      isExpired: false,
+      rescheduledWindow: { from: newFrom, to: newTo },
+    };
+  }
+
+  throw new ShelfError({
+    cause: null,
+    label,
+    status: 400,
+    shouldBeCaptured: false,
+    title: "Reservation dates have passed",
+    message:
+      "This booking's reserved period has already ended. Reload the page, then check it out with a new end date or as overdue.",
+    additionalData: { reason: "expired-reservation-checkout" },
+  });
+}
+
+/**
+ * The dates a reschedule moved, for the activity trail.
+ * See {@link recordRescheduledWindow}.
+ */
+type RescheduledDates = {
+  previous: { from: Date | null; to: Date | null };
+  window: { from: Date; to: Date };
+};
+
+/**
+ * Writes the system note naming both periods of a rescheduled window. The
+ * `BOOKING_DATES_CHANGED` events are not written here: they commit with the
+ * date move inside the check-out transaction. The note is best-effort: it runs
+ * after the commit, so a failure is logged and never reported as a failed
+ * check-out, and the check-in reminder is still scheduled.
+ *
+ * @param args.bookingId - The booking that moved
+ * @param args.organizationId - Its workspace
+ * @param args.userId - Who checked it out
+ * @param args.dates - The previous and the committed window
+ */
+async function recordRescheduledWindow({
+  bookingId,
+  organizationId,
+  userId,
+  dates,
+}: {
+  bookingId: string;
+  organizationId: string;
+  userId: string;
+  dates: RescheduledDates;
+}) {
+  /** A reservation always has both dates; the fallback only types the note. */
+  const stamp = (date: Date | null) =>
+    date ? `**${wrapDateForNote(date)}**` : "no date";
+  try {
+    const user = await getUserByID(userId, {
+      select: { id: true, ...USER_NAME_SELECT } satisfies Prisma.UserSelect,
+    });
+    await createSystemBookingNote({
+      bookingId,
+      organizationId,
+      content: `${wrapUserLinkForNote(
+        user
+      )} checked out an expired reservation with a new period: ${stamp(
+        dates.previous.from
+      )} to ${stamp(dates.previous.to)} became ${stamp(
+        dates.window.from
+      )} to ${stamp(dates.window.to)}.`,
+    });
+  } catch (err) {
+    Logger.error(
+      new ShelfError({
+        cause: err,
+        message: "Failed to write the rescheduled window's note",
+        additionalData: { bookingId },
+        label,
+      })
+    );
+  }
+}
+
 export async function checkoutBooking({
   id,
   organizationId,
   intentChoice,
+  newEndDate,
   hints,
   from,
   to,
   userId,
   provenance,
   sourceLocations,
+  seesAllBookings = false,
 }: Pick<Booking, "id" | "organizationId"> & {
   hints: ClientHint;
+  /**
+   * The caller's `access.bookings.seeAll`. A model-pool refusal names other
+   * members' bookings only when it is true; absent means they stay unnamed.
+   */
+  seesAllBookings?: boolean;
   intentChoice?: CheckoutIntentEnum;
+  /**
+   * The end date the operator picked when checking out an expired
+   * reservation with a new window; see {@link resolveExpiredCheckoutState}.
+   */
+  newEndDate?: Date | null;
   from?: Date | null;
   to?: Date | null;
   userId?: string;
@@ -3537,6 +4425,27 @@ export async function checkoutBooking({
   sourceLocations?: SourceLocationSubmission;
 }) {
   try {
+    /**
+     * A reschedule changes the window the conflict include below has to
+     * judge, and that include is part of the read. Every route passes
+     * `from`/`to` as the booking's own stored dates (read org-scoped for the
+     * conflict guard), so the window is previewed from them when the
+     * operator asked for one; the row's own status and dates settle the
+     * state once it is read, and a preview the row cannot take is refused
+     * below rather than committed against the wrong window.
+     */
+    const previewWindow =
+      to && intentChoice === CheckoutIntentEnum["with-new-end-date"]
+        ? resolveExpiredCheckoutState({
+            from: from ?? null,
+            to,
+            intentChoice,
+            newEndDate,
+          }).rescheduledWindow
+        : null;
+    const conflictFrom = previewWindow?.from ?? from;
+    const conflictTo = previewWindow?.to ?? to;
+
     const bookingFound = await db.booking
       .findUniqueOrThrow({
         where: { id, organizationId },
@@ -3548,8 +4457,8 @@ export async function checkoutBooking({
                   bookingAssets: {
                     ...createBookingConflictConditions({
                       currentBookingId: id,
-                      fromDate: from,
-                      toDate: to,
+                      fromDate: conflictFrom,
+                      toDate: conflictTo,
                     }),
                     select: {
                       id: true,
@@ -3592,6 +4501,23 @@ export async function checkoutBooking({
       bookingId: id,
     });
 
+    // Approval gate: a pending reservation request (org requires approval,
+    // no approvedAt) cannot be checked out from ANY entry point, by anyone:
+    // web dialog, mobile route, stale tab or direct POST all funnel through
+    // here, and the transaction decides again under the row lock.
+    const checkoutApprovalSettings = await db.bookingSettings.findUnique({
+      where: { organizationId },
+      select: BOOKING_APPROVAL_SWITCHES_SELECT,
+    });
+    assertBookingIsApproved({
+      status: bookingFound.status,
+      approvedAt: bookingFound.approvedAt,
+      requireBookingApproval: isBookingApprovalEnabled(
+        checkoutApprovalSettings
+      ),
+      bookingId: id,
+    });
+
     // SECURITY (defense-in-depth): reject checkout if any attached asset is
     // not in this org BEFORE any asset-derived logic runs. A legacy
     // pre-remediation cross-org link would otherwise (a) leak the foreign
@@ -3617,8 +4543,36 @@ export async function checkoutBooking({
       actorUserId: userId,
     });
 
+    const { isExpired, rescheduledWindow } = resolveExpiredCheckoutState({
+      status: bookingFound.status,
+      from: bookingFound.from,
+      to: bookingFound.to,
+      intentChoice,
+      newEndDate,
+    });
+    /**
+     * The conflict include above judged the previewed window. If the row is
+     * no longer a reservation the new window does not apply, and committing
+     * the stored dates against a check judged on other dates is not safe.
+     */
+    if (previewWindow && !rescheduledWindow) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        status: 400,
+        shouldBeCaptured: false,
+        message:
+          "The booking changed while you were checking it out. Reload it and try again.",
+      });
+    }
+    /** The window every guard below judges; see {@link CheckoutWindow}. */
+    const checkoutWindow: CheckoutWindow = rescheduledWindow ?? {
+      from: bookingFound.from,
+      to: bookingFound.to,
+    };
+
     /** Server-side conflict validation to prevent race conditions */
-    if (from && to && bookingFound.bookingAssets) {
+    if (conflictFrom && conflictTo && bookingFound.bookingAssets) {
       const conflictedAssets = bookingFound.bookingAssets
         .map((ba) => ba.asset)
         .filter((asset) => hasAssetBookingConflicts(asset, id));
@@ -3649,8 +4603,8 @@ export async function checkoutBooking({
     await assertKitsNotBookedElsewhere({
       slices: bookingFound.bookingAssets,
       bookingId: id,
-      from,
-      to,
+      from: checkoutWindow.from,
+      to: checkoutWindow.to,
       organizationId,
       action: "check out booking",
     });
@@ -3708,15 +4662,19 @@ export async function checkoutBooking({
     );
 
     /**
-     * This checks if the booking end date is in the past
-     * We need this because sometimes the user can checkout a booking
-     * that is already overdue for check in
+     * `isExpired` was settled up front by {@link resolveExpiredCheckoutState}:
+     * an expired reservation the operator confirmed "as overdue" lands in
+     * OVERDUE; a reschedule or a normal check-out lands ONGOING.
      */
-    const isExpired = isBookingExpired({ to: bookingFound.to! });
-
     const dataToUpdate: Prisma.BookingUpdateInput = {
       status: isExpired ? BookingStatus.OVERDUE : BookingStatus.ONGOING,
     };
+
+    /**
+     * Reschedule of an expired reservation. Exclusive with the early branch
+     * below: early needs a future start, expired a past end.
+     */
+    applyRescheduledWindow(dataToUpdate, rescheduledWindow);
 
     /**
      * The kits this check-out takes off the shelf, so their status can be
@@ -3799,6 +4757,9 @@ export async function checkoutBooking({
       });
     }
 
+    /** The slices this check-out sent out, set inside the transaction. */
+    let departedSlices: Array<{ id: string; assetId: string }> = [];
+
     await db.$transaction(
       async (tx) => {
         // Authoritative status check. The pre-transaction assert above is a
@@ -3819,7 +4780,95 @@ export async function checkoutBooking({
           bookingId: id,
         });
 
-        await checkoutBookingWritesWithinTx(tx, {
+        // An expired reservation re-dated to a new end later than the approved
+        // one asks for more time than was approved: refused for a member whose
+        // own reservations need approval. Approvers pass. An early check-out
+        // (the start moved earlier) is not held to this rule: picking up a
+        // little before the start is everyday use.
+        const asksForMoreTime =
+          rescheduledWindow != null &&
+          rescheduledWindow.to.getTime() > bookingFound.to.getTime();
+        if (
+          asksForMoreTime &&
+          lockedStatus === BookingStatus.RESERVED &&
+          (await applyRequestGrowthRule(tx, {
+            bookingId: id,
+            organizationId,
+            actorUserId: userId,
+          }))
+        ) {
+          throw requestGrowthRefusal({ bookingId: id, status: lockedStatus });
+        }
+
+        /**
+         * The expired-reservation answer was given for a RESERVED row. If the
+         * row moved on meanwhile (another operator's click, a retry after a
+         * success), landing it OVERDUE or rewriting its dates would act on a
+         * state nobody looked at. The check-out itself still goes through
+         * `assertBookingIsOpen`; only the answer is withdrawn.
+         */
+        if (
+          (isExpired || rescheduledWindow) &&
+          lockedStatus !== BookingStatus.RESERVED
+        ) {
+          throw new ShelfError({
+            cause: null,
+            label,
+            status: 400,
+            shouldBeCaptured: false,
+            message:
+              "The booking changed while you were checking it out. Reload it and try again.",
+          });
+        }
+
+        /**
+         * A reschedule is a new reservation over the new window, so it is
+         * measured the way reserving one is: the units the booking still owes
+         * by model, then its units booked by name, against the model pools
+         * other bookings draw from over that window. Assets and kits are
+         * judged by the conflict guards above, quantity pools by the windowed
+         * guard below.
+         *
+         * The request guard runs first so one sorted pass covers every
+         * `AssetModel` row this transaction locks (`alsoLockAssetModelIds`),
+         * as in `reserveBooking`.
+         */
+        if (rescheduledWindow) {
+          const namedIndividualAssets = bookingFound.bookingAssets
+            .map((ba) => ba.asset)
+            .filter((asset) => asset.type === AssetType.INDIVIDUAL);
+
+          await assertOutstandingModelRequestsFit({
+            bookingId: bookingFound.id,
+            organizationId,
+            from: rescheduledWindow.from,
+            to: rescheduledWindow.to,
+            action: "check out booking",
+            alsoLockAssetModelIds: namedIndividualAssets
+              .map((asset) => asset.assetModelId)
+              .filter((assetModelId): assetModelId is string => !!assetModelId),
+            tx,
+            hints,
+            userId,
+            revealOtherBookings: seesAllBookings,
+          });
+
+          await assertModelUnitsNotReservedElsewhere({
+            assets: namedIndividualAssets,
+            bookingId: bookingFound.id,
+            bookingStatus: lockedStatus,
+            windowChanged: true,
+            organizationId,
+            from: rescheduledWindow.from,
+            to: rescheduledWindow.to,
+            tx,
+            hints,
+            userId,
+            revealOtherBookings: seesAllBookings,
+          });
+        }
+
+        ({ departedSlices } = await checkoutBookingWritesWithinTx(tx, {
           bookingId: bookingFound.id,
           // The status this transaction holds, not the pre-transaction read:
           // it decides whether the model-reservation guard runs.
@@ -3834,13 +4883,16 @@ export async function checkoutBooking({
           dataToUpdate,
           kitIds,
           hasKits,
-          // Booking's own committed window — windows the QT availability
-          // guard (see the doc comment on `checkoutBookingWritesWithinTx`).
-          from: bookingFound.from,
-          to: bookingFound.to,
+          // The window this check-out commits (the booking's own, or the
+          // shifted one on a reschedule). It windows the QT availability
+          // guard; see the doc comment on `checkoutBookingWritesWithinTx`.
+          from: checkoutWindow.from,
+          to: checkoutWindow.to,
           checkedOutById: userId ?? null,
           sourceLocations,
-        });
+          hints,
+          revealOtherBookings: seesAllBookings,
+        }));
 
         // Activity events — one BOOKING_CHECKED_OUT per asset on the
         // booking. Map through the deduped asset ids so a multi-row asset
@@ -3877,6 +4929,26 @@ export async function checkoutBooking({
             tx
           );
         }
+
+        // A reschedule moves both dates: one BOOKING_DATES_CHANGED per date,
+        // committed with the move itself, as the reports read them. The
+        // human-readable note follows after the commit.
+        if (rescheduledWindow) {
+          await recordEvents(
+            (["from", "to"] as const).map((field) => ({
+              organizationId,
+              actorUserId: userId ?? null,
+              action: "BOOKING_DATES_CHANGED" as const,
+              entityType: "BOOKING" as const,
+              entityId: bookingFound.id,
+              bookingId: bookingFound.id,
+              field,
+              fromValue: bookingFound[field]?.toISOString() ?? null,
+              toValue: rescheduledWindow[field].toISOString(),
+            })),
+            tx
+          );
+        }
       },
       { timeout: 15000 }
     );
@@ -3889,14 +4961,10 @@ export async function checkoutBooking({
     const effectiveStatus =
       (dataToUpdate.status as BookingStatus) ?? bookingFound.status;
 
-    // Extracted to a shared helper so `fulfilModelRequestsAndCheckout`
-    // can run the same post-commit work (status transition note,
-    // scheduler, reminders, hydrate) without duplicating the body.
-    // `organizationId` is required for `createStatusTransitionNote` and
-    // `createSystemBookingNote` — forwarded inside the helper, see
-    // {@link runCheckoutSideEffects}. The helper itself delegates the
-    // scheduler tail to `scheduleCheckinReminderForBooking` (shared with
-    // the progressive-checkout path).
+    // Shared with `fulfilModelRequestsAndCheckout`: the status transition
+    // note, each departed asset's "checked out" line, the scheduler and
+    // reminders, and the hydrated return payload. See
+    // {@link runCheckoutSideEffects}.
     return await runCheckoutSideEffects({
       bookingFound,
       userId,
@@ -3905,8 +4973,15 @@ export async function checkoutBooking({
       hints,
       organizationId,
       isExpired,
+      rescheduled: rescheduledWindow
+        ? {
+            previous: { from: bookingFound.from, to: bookingFound.to },
+            window: rescheduledWindow,
+          }
+        : null,
       provenance,
       bookingSliceIds: bookingFound.bookingAssets.map((ba) => ba.id),
+      departedSlices,
     });
   } catch (cause) {
     throw new ShelfError({
@@ -3943,6 +5018,7 @@ export async function checkoutBooking({
  * `checkoutBooking` + `addScannedAssetsToBooking`:
  *   - Activity notes for each scanned asset/kit
  *   - Status transition note
+ *   - A "checked out asset with" line on each asset that left
  *   - Scheduler cancellation + rescheduling (checkin-reminder / overdue)
  *   - Hydrated booking payload returned
  *
@@ -3957,10 +5033,11 @@ export async function checkoutBooking({
  * @param args.assetIds - Scanned asset IDs (QRs resolved to assets). May include off-model scans; those bypass the model-request drain and land as direct BookingAssets.
  * @param args.kitIds - Optional scanned kit IDs, forwarded for note attribution + kit status sync. The members that land on the booking come from `kitSlices`, not from these ids.
  * @param args.kitSlices - Optional kit-driven slice specs for those kits. Their INDIVIDUAL members discharge matching model requests like any other unit of their model.
- * @param args.checkoutIntentChoice - If `"with-adjusted-date"` and the booking is an early checkout, `booking.from` is rewritten to "now" and the original value preserved on `booking.originalFrom`. Same semantics as `checkoutBooking`'s `intentChoice`.
+ * @param args.checkoutIntentChoice - If `"with-adjusted-date"` and the booking is an early checkout, `booking.from` is rewritten to "now" and the original value preserved on `booking.originalFrom`. Same semantics as `checkoutBooking`'s `intentChoice`. On an expired reservation it must be `"without-adjusted-date"`: this path cannot reschedule; see `resolveExpiredCheckoutState`.
  * @param args.hints - Client hints used for scheduler timestamps + check-in reminder emails post-commit.
  * @param args.from - Optional booking.from for conflict detection (mirrors `checkoutBooking`'s pre-tx conflict guard).
  * @param args.to - Optional booking.to for conflict detection.
+ * @param args.seesAllBookings - The caller's `access.bookings.seeAll`; a model-pool refusal names other members' bookings only when true.
  * @returns The hydrated booking with reservation-email includes (same shape as `checkoutBooking`).
  * @throws {ShelfError} 400 if the booking holds no items after the scan.
  * @throws {ShelfError} 400 if any QUANTITY_TRACKED asset lacks pool availability.
@@ -3979,10 +5056,16 @@ export async function fulfilModelRequestsAndCheckout({
   to,
   provenance,
   sourceLocations,
+  seesAllBookings = false,
 }: {
   bookingId: Booking["id"];
   organizationId: Booking["organizationId"];
   userId: string;
+  /**
+   * The caller's `access.bookings.seeAll`. A model-pool refusal names other
+   * members' bookings only when it is true; absent means they stay unnamed.
+   */
+  seesAllBookings?: boolean;
   assetIds: Asset["id"][];
   kitIds?: string[];
   /**
@@ -4007,6 +5090,16 @@ export async function fulfilModelRequestsAndCheckout({
 }) {
   try {
     /**
+     * The expired-reservation gate, as in `checkoutBooking`, but this path
+     * never commits a new window: the scanned units join the booking inside
+     * the transaction against the stored dates, so a reschedule here could
+     * not judge them. A reschedule is refused and pointed at the header's
+     * Check out.
+     */
+    const conflictFrom = from;
+    const conflictTo = to;
+
+    /**
      * Pre-tx: hydrate the booking with the same include shape
      * `checkoutBooking` uses so we can run the conflict + custody guards
      * against the pre-existing asset set. The newly scanned assets are
@@ -4024,8 +5117,8 @@ export async function fulfilModelRequestsAndCheckout({
                   bookingAssets: {
                     ...createBookingConflictConditions({
                       currentBookingId: bookingId,
-                      fromDate: from,
-                      toDate: to,
+                      fromDate: conflictFrom,
+                      toDate: conflictTo,
                     }),
                     select: {
                       id: true,
@@ -4052,8 +5145,18 @@ export async function fulfilModelRequestsAndCheckout({
         });
       });
 
+    // This path never reschedules (`allowReschedule: false`), so every guard
+    // below judges the booking's stored window.
+    const { isExpired } = resolveExpiredCheckoutState({
+      status: bookingFound.status,
+      from: bookingFound.from,
+      to: bookingFound.to,
+      intentChoice: checkoutIntentChoice,
+      allowReschedule: false,
+    });
+
     /** Server-side conflict validation on pre-existing assets */
-    if (from && to && bookingFound.bookingAssets) {
+    if (conflictFrom && conflictTo && bookingFound.bookingAssets) {
       const conflictedAssets = bookingFound.bookingAssets
         .map((ba) => ba.asset)
         .filter((asset) => hasAssetBookingConflicts(asset, bookingId));
@@ -4079,8 +5182,8 @@ export async function fulfilModelRequestsAndCheckout({
     await assertKitsNotBookedElsewhere({
       slices: bookingFound.bookingAssets,
       bookingId,
-      from,
-      to,
+      from: bookingFound.from,
+      to: bookingFound.to,
       organizationId,
       action: "check out booking",
     });
@@ -4116,7 +5219,6 @@ export async function fulfilModelRequestsAndCheckout({
       });
     }
 
-    const isExpired = isBookingExpired({ to: bookingFound.to! });
     const isEarlyCheckout = isBookingEarlyCheckout(bookingFound.from!);
 
     /**
@@ -4124,7 +5226,8 @@ export async function fulfilModelRequestsAndCheckout({
      * adjustment). We intentionally match `checkoutBooking`'s existing
      * timezone-aware date rewrite so the two code paths produce
      * byte-identical `from`/`originalFrom` values when the operator
-     * chooses `"with-adjusted-date"`.
+     * chooses `"with-adjusted-date"`. `isExpired` was settled up front by
+     * `resolveExpiredCheckoutState`.
      */
     const dataToUpdate: Prisma.BookingUpdateInput = {
       status: isExpired ? BookingStatus.OVERDUE : BookingStatus.ONGOING,
@@ -4182,11 +5285,12 @@ export async function fulfilModelRequestsAndCheckout({
      * early-date adjustment, and the status transition are all reverted
      * together.
      */
-    // Whether the scan named every row that went out, set inside the
-    // transaction. The activity line names the batch's method only then: a
-    // row the scan did not name is recorded with its method not said, and the
-    // line must not claim it was scanned.
-    let everyRowScanned = true;
+    // The rows that went out without the scan naming them, set inside the
+    // transaction. They are recorded with their method not said, so no
+    // activity line covering one of them may claim it was scanned.
+    let unscannedSliceIds = new Set<string>();
+    /** The slices this check-out sent out, set inside the transaction. */
+    let departedSlices: Array<{ id: string; assetId: string }> = [];
     await db.$transaction(
       async (tx) => {
         // Hold the booking and its model requests for the rest of the
@@ -4200,6 +5304,13 @@ export async function fulfilModelRequestsAndCheckout({
           bookingId,
           organizationId
         );
+        // A pending request is refused under the lock, before the scan below
+        // adds anything.
+        await assertRequestApprovedWithinTx(tx, {
+          bookingId,
+          organizationId,
+          actorUserId: userId,
+        });
         // Models before request rows. The reservation writers lock the model
         // first and hold no booking lock, so taking the request rows first
         // inverts that pair and deadlocks the two transactions against each
@@ -4218,7 +5329,15 @@ export async function fulfilModelRequestsAndCheckout({
           bookingId,
           organizationId,
           userId,
+          hints,
+          revealOtherBookings: seesAllBookings,
         });
+        // A scanned extra that answers no reservation asks for more than was
+        // approved. At check-out there is no later approval to wait for, so
+        // a member whose own reservations need approval is refused.
+        if (scanResult.approvalCleared) {
+          throw requestGrowthRefusal({ bookingId, status: lockedStatus });
+        }
         // Read post-commit, for the notes below. A scan that only claimed a
         // unit already on the booking added nothing to narrate.
         addedAssetIds = scanResult.addedAssetIds;
@@ -4274,7 +5393,7 @@ export async function fulfilModelRequestsAndCheckout({
         );
         const hasKits = unionKitIds.length > 0;
 
-        await checkoutBookingWritesWithinTx(tx, {
+        ({ departedSlices } = await checkoutBookingWritesWithinTx(tx, {
           bookingId,
           organizationId,
           // Read under the booking's row lock above, so a concurrent reserve
@@ -4287,13 +5406,16 @@ export async function fulfilModelRequestsAndCheckout({
           dataToUpdate,
           kitIds: unionKitIds,
           hasKits,
-          // Booking's own committed window — windows the QT availability
-          // guard (see the doc comment on `checkoutBookingWritesWithinTx`).
+          // The booking's own committed window: it windows the QT
+          // availability guard (see the doc comment on
+          // `checkoutBookingWritesWithinTx`).
           from: bookingFound.from,
           to: bookingFound.to,
           checkedOutById: userId ?? null,
           sourceLocations,
-        });
+          hints,
+          revealOtherBookings: seesAllBookings,
+        }));
 
         /**
          * Activity events — mirrors `checkoutBooking`'s emission so the
@@ -4320,7 +5442,11 @@ export async function fulfilModelRequestsAndCheckout({
             addedAssetIds,
             claimedAssetIds,
           });
-          everyRowScanned = postScanBookingAssets.every(wasScanned);
+          unscannedSliceIds = new Set(
+            postScanBookingAssets
+              .filter((ba) => !wasScanned(ba))
+              .map((ba) => ba.id)
+          );
           await recordEvents(
             postScanBookingAssets.map((ba) => ({
               organizationId,
@@ -4372,10 +5498,9 @@ export async function fulfilModelRequestsAndCheckout({
       hints,
       organizationId,
       isExpired,
-      provenance:
-        provenance && !everyRowScanned
-          ? { ...provenance, method: null }
-          : provenance,
+      provenance,
+      unscannedSliceIds,
+      departedSlices,
     });
   } catch (cause) {
     throw new ShelfError({
@@ -4448,32 +5573,6 @@ const CATEGORY_FIELD = {
   (typeof CHECKIN_DISPOSITION_CATEGORIES)[number],
   keyof DispositionCategoryBreakdown
 >;
-
-/**
- * Units a slice actually sent out on its booking.
- *
- * Whether a slice left is answered by its own `checkedOutAt` and nothing else:
- * {@link computeBookingAssetsSliceRemainingToCheckOut} reports a slice with no
- * session claims as fully dispatched whenever the booking is live and the
- * ASSET reads CHECKED_OUT, and that status is global, so a sibling slice being
- * out is enough to trigger it. A slice that never left sent nothing.
- *
- * A slice marked out that the sessions cannot size falls back to its booked
- * quantity, the direction that keeps its kit held while the two disagree.
- *
- * @param slice - The slice's booked quantity and its check-out marker
- * @param remainingToCheckOut - What the slice can still check out, from
- *   {@link computeBookingAssetsSliceRemainingToCheckOut}
- * @returns Units the slice sent out, at most its booked quantity
- */
-export function unitsSentOutOnSlice(
-  slice: { quantity: number; checkedOutAt: Date | null },
-  remainingToCheckOut: number
-): number {
-  if (!slice.checkedOutAt) return 0;
-  const dispatched = slice.quantity - remainingToCheckOut;
-  return dispatched > 0 ? dispatched : slice.quantity;
-}
 
 /**
  * Returns how many units of a QUANTITY_TRACKED asset still need to be
@@ -4727,84 +5826,139 @@ export function spreadSessionDispositionsOverSlices(args: {
   return spread;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
+/**
+ * Units of one asset still to check in on a booking: the asset-level figure of
+ * {@link computeBookingCheckinRemaining}, for a caller that needs one asset.
+ * Reach for the batched helper whenever there are several.
+ *
+ * @param tx - Prisma transaction client (or the default `db` client)
+ * @param bookingId - Booking the asset belongs to
+ * @param assetId - The asset to measure
+ * @returns Units still to check in, floored at 0
+ */
 export async function computeBookingAssetRemaining(
-  tx: any,
+  tx: BookingCheckinRemainingClient,
   bookingId: Booking["id"],
   assetId: Asset["id"]
 ): Promise<number> {
-  // The old `bookingId_assetId` composite unique was replaced by two
-  // partial uniques (manual + kit-driven) so the same asset can have
-  // multiple BookingAsset rows in one booking — sum the per-row
-  // quantities to get the total booked for this (booking, asset)
-  // pair. `ConsumptionLog` is still keyed by (bookingId, assetId)
-  // alone (no per-row attribution), so its aggregate already covers
-  // the booking-asset combination regardless of which slice the
-  // check-in happened against.
-  const [pivots, loggedSum] = await Promise.all([
-    tx.bookingAsset.findMany({
-      where: { bookingId, assetId },
-      select: { quantity: true },
-    }),
-    tx.consumptionLog.aggregate({
-      where: {
-        assetId,
-        bookingId,
-        category: { in: CHECKIN_DISPOSITION_CATEGORIES },
-      },
-      _sum: { quantity: true },
-    }),
+  const { byAsset } = await computeBookingCheckinRemaining(tx, bookingId, [
+    assetId,
   ]);
-
-  const booked = (pivots as Array<{ quantity: number }>).reduce(
-    (sum, p) => sum + (p.quantity ?? 0),
-    0
-  );
-  const logged = loggedSum._sum?.quantity ?? 0;
-  return Math.max(0, booked - logged);
+  return byAsset.get(assetId) ?? 0;
 }
 
 /**
- * Remaining units for a SINGLE BookingAsset slice (Polish-7b per-row
- * check-in cap). Unlike {@link computeBookingAssetRemaining} (which sums
- * every slice of the asset), this bounds one slice:
+ * Minimal Prisma surface the check-in remaining reads touch. Both the
+ * extended top-level client (`db`) and an interactive transaction client
+ * satisfy it, like {@link CheckoutRemainingTxClient} for the check-out side.
+ */
+type BookingCheckinRemainingClient = Pick<
+  ExtendedPrismaClient,
+  "bookingAsset" | "consumptionLog"
+>;
+
+/** Units still to check in, per asset and per slice, on one booking. */
+export type BookingCheckinRemaining = {
+  /** Units still to check in for each asset, by asset id. */
+  byAsset: Map<string, number>;
+  /** Units still to check in for each of those assets' slices, by slice id. */
+  bySlice: Map<string, number>;
+};
+
+/**
+ * The units still to check in for MANY assets on ONE booking, and for each
+ * of their slices, in two queries whatever the number of assets.
  *
- *   `slice.quantity − Σ(ConsumptionLog tagged with this bookingAssetId)`
+ * A check-in session reads this once, under the asset locks, and then counts
+ * each disposition's units off in memory. That gives the same numbers as
+ * re-querying after every disposition, because the session's own logs are
+ * the only ones written while it holds the locks, and each disposition writes
+ * exactly the units it claims (a RETURN log plus the CONSUME / LOSS / DAMAGE
+ * ledger rows). Each is tagged with a slice: the one the disposition names,
+ * or the one the writer assigns when it names none.
  *
- * Only logs explicitly attributed to this slice count — legacy
- * `bookingAssetId IS NULL` logs are intentionally excluded here. The
- * caller (`partialCheckinBooking`) takes `min(asset-level remaining,
- * slice remaining)` as the cap, so the asset-level guard still accounts
- * for those NULL logs and the total can never be over-checked-in.
+ * - Asset level: `Σ(BookingAsset.quantity) − Σ(every check-in log of the
+ *   asset)`, legacy untagged logs included.
+ * - Slice level: `slice.quantity − Σ(logs tagged with that slice)`.
+ *
+ * Both floor at 0. An asset or slice not on the booking reads 0.
  *
  * @param tx - Prisma transaction client (or the default `db` client)
- * @param bookingId - Booking the slice belongs to
- * @param bookingAssetId - The BookingAsset row id to measure
+ * @param bookingId - Booking the assets belong to
+ * @param assetIds - Assets to measure (duplicates ignored)
+ * @returns Remaining units by asset id and by slice id
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function computeBookingAssetSliceRemaining(
-  tx: any,
+export async function computeBookingCheckinRemaining(
+  tx: BookingCheckinRemainingClient,
   bookingId: Booking["id"],
-  bookingAssetId: string
-): Promise<number> {
-  const [slice, loggedSum] = await Promise.all([
-    tx.bookingAsset.findUnique({
-      where: { id: bookingAssetId },
-      select: { quantity: true },
+  assetIds: Asset["id"][]
+): Promise<BookingCheckinRemaining> {
+  const ids = [...new Set(assetIds)];
+  const byAsset = new Map<string, number>();
+  const bySlice = new Map<string, number>();
+  if (ids.length === 0) return { byAsset, bySlice };
+
+  const [slices, loggedGroups] = (await Promise.all([
+    tx.bookingAsset.findMany({
+      where: { bookingId, assetId: { in: ids } },
+      select: { id: true, assetId: true, quantity: true },
     }),
-    tx.consumptionLog.aggregate({
+    tx.consumptionLog.groupBy({
+      by: ["assetId", "bookingAssetId"],
       where: {
         bookingId,
-        bookingAssetId,
-        category: { in: CHECKIN_DISPOSITION_CATEGORIES },
+        assetId: { in: ids },
+        category: { in: [...CHECKIN_DISPOSITION_CATEGORIES] },
       },
       _sum: { quantity: true },
     }),
-  ]);
+  ])) as [
+    Array<{ id: string; assetId: string; quantity: number | null }>,
+    Array<{
+      assetId: string;
+      bookingAssetId: string | null;
+      _sum: { quantity: number | null } | null;
+    }>,
+  ];
 
-  const booked = (slice as { quantity: number } | null)?.quantity ?? 0;
-  const logged = loggedSum._sum?.quantity ?? 0;
-  return Math.max(0, booked - logged);
+  const loggedByAsset = new Map<string, number>();
+  const loggedBySlice = new Map<string, number>();
+  for (const group of loggedGroups) {
+    const quantity = group._sum?.quantity ?? 0;
+    loggedByAsset.set(
+      group.assetId,
+      (loggedByAsset.get(group.assetId) ?? 0) + quantity
+    );
+    if (group.bookingAssetId) {
+      loggedBySlice.set(
+        group.bookingAssetId,
+        (loggedBySlice.get(group.bookingAssetId) ?? 0) + quantity
+      );
+    }
+  }
+
+  const bookedByAsset = new Map<string, number>();
+  for (const slice of slices) {
+    const booked = slice.quantity ?? 0;
+    bookedByAsset.set(
+      slice.assetId,
+      (bookedByAsset.get(slice.assetId) ?? 0) + booked
+    );
+    bySlice.set(
+      slice.id,
+      Math.max(0, booked - (loggedBySlice.get(slice.id) ?? 0))
+    );
+  }
+  for (const assetId of ids) {
+    byAsset.set(
+      assetId,
+      Math.max(
+        0,
+        (bookedByAsset.get(assetId) ?? 0) - (loggedByAsset.get(assetId) ?? 0)
+      )
+    );
+  }
+  return { byAsset, bySlice };
 }
 
 /**
@@ -5051,7 +6205,7 @@ export async function computeBookingAssetRemainingToCheckOut(
 
 /**
  * Per-slice remaining units that can still be checked OUT. Mirror of
- * {@link computeBookingAssetSliceRemaining} (the check-IN side) on the OUT
+ * {@link computeBookingCheckinRemaining} (the check-IN side) on the OUT
  * side: bounds one slice rather than summing every slice of the asset.
  *
  *   `slice.quantity − Σ(PartialBookingCheckout claims attributed to this slice)`
@@ -5741,10 +6895,19 @@ export async function checkinBooking({
   specificAssetIds,
   checkins,
   provenance,
+  completesPartialCheckin = false,
 }: Pick<Booking, "id" | "organizationId"> & {
   hints: ClientHint;
   intentChoice?: CheckinIntentEnum;
   userId?: string;
+  /**
+   * True when a partial check-in hands over because its batch returns the last
+   * items still out. Each returned asset's line then says so ("checked in the
+   * last items still out ..., which completed the booking.") instead of
+   * "checked in asset with". Written after the check-in commits, so a refused
+   * check-in leaves no line.
+   */
+  completesPartialCheckin?: boolean;
   /**
    * How and from where the check-in was made. Recorded on every
    * `BOOKING_CHECKED_IN` event and said on the booking's activity line. The
@@ -5754,10 +6917,11 @@ export async function checkinBooking({
   provenance?: BookingMethodProvenance;
   specificAssetIds?: string[];
   /**
-   * Optional per-asset dispositions. When omitted, qty-tracked assets
-   * on the booking default to "return all remaining" (TWO_WAY) or
-   * "consume all remaining" (ONE_WAY) — the happy-path when the user hits
-   * the big Check-in button without opening the scanner drawer.
+   * Optional per-asset dispositions. When omitted, each qty-tracked slice
+   * returns (TWO_WAY) or consumes (ONE_WAY) the units it still has out,
+   * capped by what the booking has left to account for; a slice that never
+   * left gets no disposition. This is the happy path when the user hits the
+   * big Check-in button without opening the scanner drawer.
    */
   checkins?: CheckinDispositionInput[];
 }) {
@@ -5781,9 +6945,10 @@ export async function checkinBooking({
               // `getKitIdsToAcquire`, so dropping either is a type error.
               assetKitId: true,
               sourceKitId: true,
-              // Whether the slice left, which bounds what the auto-default may
-              // consume on it.
+              // Whether the slice left and how many of its units did, which
+              // bounds what the auto-default may return or consume on it.
               checkedOutAt: true,
+              checkedOutQuantity: true,
               // Whether the slice already came back, so its check-in event does
               // not claim the method of this check-in.
               checkedInAt: true,
@@ -6012,10 +7177,10 @@ export async function checkinBooking({
 
     /**
      * Build the lookups of explicit dispositions. Qty-tracked slices
-     * without an explicit entry will auto-fill their remaining quantity
-     * inside the transaction (default: RETURN all for TWO_WAY, CONSUME
-     * all for ONE_WAY). This is the "big Check-in button" happy path —
-     * everything's back.
+     * without an explicit entry auto-fill the units they still have out
+     * inside the transaction (default: RETURN them for TWO_WAY, CONSUME them
+     * for ONE_WAY). This is the "big Check-in button" happy path: everything
+     * that left is back, and a slice that never left logs nothing.
      *
      * Two maps because a caller can target a disposition either:
      *   - at a specific slice (`bookingAssetId` set) — exact attribution,
@@ -6055,13 +7220,14 @@ export async function checkinBooking({
         title: ba.asset.title,
         quantity: ba.quantity,
         checkedOutAt: ba.checkedOutAt ?? null,
+        checkedOutQuantity: ba.checkedOutQuantity ?? 0,
       }))
       // The relation carries no ORDER BY, so the order is fixed here. By asset
       // first: the loop locks each asset as it reaches it, and two check-ins
       // must lock shared assets in the same order or they can deadlock. Then,
       // within an asset, standalone before kit-driven, the order every untagged
       // claim uses, because an asset-level disposition applies to the FIRST
-      // slice of its asset.
+      // slice of its asset that has units still out.
       .sort((a, b) =>
         a.assetId !== b.assetId
           ? a.assetId < b.assetId
@@ -6098,6 +7264,27 @@ export async function checkinBooking({
 
     const qtySummariesRef: { value: CheckinQtySummary[] } = { value: [] };
 
+    /**
+     * The slices this check-in brings back: out on this booking and not back
+     * yet. A slice that never left, or came back on an earlier return, is not
+     * among them: `Asset.status` is global, so judging by asset alone would
+     * also take in a sibling slice and claim it came back now. Each one gets a
+     * BOOKING_CHECKED_IN event, and its asset the "checked in asset with" line.
+     *
+     * An INDIVIDUAL slice also needs its asset in `assetsToCheckinSet`: that
+     * set leaves out an asset another live booking still has out. A
+     * QUANTITY_TRACKED slice does not: other bookings holding units of the same
+     * pool is ordinary, and the disposition loop returns this slice's units
+     * whatever the set says.
+     */
+    const checkedInBookingAssets = bookingFound.bookingAssets.filter(
+      (ba) =>
+        (ba.asset.type === AssetType.QUANTITY_TRACKED ||
+          assetsToCheckinSet.has(ba.asset.id)) &&
+        Boolean(ba.checkedOutAt) &&
+        !ba.checkedInAt
+    );
+
     /** Kit memberships the check-in shrank or emptied, for the post-tx notes. */
     const destroyedKitUnitsRef: { value: DestroyedKitUnitsResult | null } = {
       value: null,
@@ -6117,49 +7304,22 @@ export async function checkinBooking({
         /**
          * Per-qty-tracked-asset disposition work. Runs FIRST so the
          * pool-drain guard can read the current `Asset.quantity` before
-         * downstream status flips. Uses the Phase 2 row-lock pattern.
+         * downstream status flips, locking each asset row before it writes.
          */
-        /**
-         * ConsumptionLog rows require an attributed user. `checkinBooking`
-         * permits `userId === undefined` (legacy signature), but we can't
-         * write logs without one. If the booking has qty-tracked assets
-         * with remaining units, userId must be provided.
-         */
-        if (qtyTrackedAssetIds.length > 0 && !userId) {
-          // Check if any qty-tracked asset actually has work to do.
-          for (const assetId of qtyTrackedAssetIds) {
-            const remaining = await computeBookingAssetRemaining(
-              tx,
-              id,
-              assetId
-            );
-            if (remaining > 0) {
-              throw new ShelfError({
-                cause: null,
-                status: 400,
-                label,
-                message:
-                  "Internal error: userId is required to check in a booking with quantity-tracked assets.",
-              });
-            }
-          }
-        }
 
         /**
-         * Per-asset running pool of remaining units, seeded once from the
-         * asset-level `computeBookingAssetRemaining`. As each slice claims
-         * units we decrement this so the SUM across all slices of one asset
-         * can never exceed the asset-level remaining — the backstop that
-         * accounts for legacy `bookingAssetId IS NULL` logs which the
-         * per-slice helper deliberately excludes.
+         * Units still to check in, for every asset and slice, in one read.
+         * `byAsset` is the per-asset running pool: as each slice claims units
+         * it is decremented, so the SUM across all slices of one asset can
+         * never exceed the asset-level remaining. That is the backstop for
+         * legacy `bookingAssetId IS NULL` logs, which a slice's own remaining
+         * deliberately excludes. A slice's remaining is read once: the loop
+         * below visits each slice once.
          */
-        const assetRemainingSoFar = new Map<string, number>();
-        for (const assetId of qtyTrackedAssetIds) {
-          assetRemainingSoFar.set(
-            assetId,
-            await computeBookingAssetRemaining(tx, id, assetId)
-          );
-        }
+        const checkinRemaining = await computeBookingCheckinRemaining(tx, id, [
+          ...qtyTrackedAssetIds,
+        ]);
+        const assetRemainingSoFar = checkinRemaining.byAsset;
 
         /**
          * Asset-level explicit dispositions (no `bookingAssetId`) apply to
@@ -6190,45 +7350,32 @@ export async function checkinBooking({
         const destroyedUnitsByAssetKitId = new Map<string, number>();
 
         /**
-         * What each ONE_WAY slice can still check out, to size the units it
-         * sent out. Only read for slices that left: one that never did sent
-         * nothing, and no read is needed to say so.
+         * Each pool's stock before this loop's first write to it, and the
+         * ledger events of every slice that used up its units. Recorded once
+         * after the loop, so a check-in of many slices reads each pool twice
+         * in all, not twice per slice. Safe here because each slice is
+         * visited once and caps itself on its own rows plus the in-memory
+         * `assetRemainingSoFar`; `partialCheckinBooking` re-reads the
+         * booking's rows per disposition and so writes per disposition.
          */
-        const remainingToCheckOutBySlice =
-          await computeBookingAssetsSliceRemainingToCheckOut(
-            tx,
-            id,
-            qtyTrackedSlices
-              .filter(
-                (slice) =>
-                  slice.consumptionType === "ONE_WAY" && slice.checkedOutAt
-              )
-              .map((slice) => slice.id)
-          );
+        const stockChangesByAssetId = new Map<string, StockChangeInput>();
 
         /**
-         * Units already accounted for on each ONE_WAY slice, from every
-         * disposition this booking has logged for the asset. An earlier
-         * mobile check-in names no slice, so its logs are untagged; they are
-         * spread over the slices with {@link spreadSessionDispositionsOverSlices},
-         * the attribution the partial check-in used when it took that
-         * session's units out of the kit. Counting tagged logs alone would
-         * credit those units to no slice, consume a slice's units a second
-         * time and leave the kit holding units that are gone.
+         * Units already accounted for on each slice, from every disposition
+         * this booking has logged for the asset. An earlier mobile check-in
+         * names no slice, so its logs are untagged; they are spread over the
+         * slices with {@link spreadSessionDispositionsOverSlices}, the
+         * attribution the partial check-in used when it took that session's
+         * units out of the kit. Counting tagged logs alone would credit those
+         * units to no slice, so a slice's units would be consumed or returned
+         * a second time and a kit would keep holding units that are gone.
          */
-        const oneWayAssetIds = [
-          ...new Set(
-            qtyTrackedSlices
-              .filter((slice) => slice.consumptionType === "ONE_WAY")
-              .map((slice) => slice.assetId)
-          ),
-        ];
         const accountedBySliceId = new Map<string, number>();
-        if (oneWayAssetIds.length > 0) {
+        if (qtyTrackedAssetIds.length > 0) {
           const loggedRows = await tx.consumptionLog.findMany({
             where: {
               bookingId: id,
-              assetId: { in: oneWayAssetIds },
+              assetId: { in: qtyTrackedAssetIds },
               category: { in: [...CHECKIN_DISPOSITION_CATEGORIES] },
             },
             select: {
@@ -6245,7 +7392,7 @@ export async function checkinBooking({
               ? [{ ...row, category: row.category }]
               : []
           );
-          for (const assetId of oneWayAssetIds) {
+          for (const assetId of qtyTrackedAssetIds) {
             const spread = spreadSessionDispositionsOverSlices({
               slices: qtyTrackedSlices
                 .filter((slice) => slice.assetId === assetId)
@@ -6253,10 +7400,7 @@ export async function checkinBooking({
                   id: slice.id,
                   assetKitId: slice.assetKitId,
                   booked: slice.quantity,
-                  owed: unitsSentOutOnSlice(
-                    slice,
-                    remainingToCheckOutBySlice.get(slice.id) ?? 0
-                  ),
+                  owed: resolveSentUnits(slice),
                 })),
               priorLogs: [],
               sessionLogs: loggedDispositions.filter(
@@ -6275,12 +7419,35 @@ export async function checkinBooking({
           }
         }
 
-        for (const slice of qtyTrackedSlices) {
-          const sliceRemaining = await computeBookingAssetSliceRemaining(
-            tx,
-            id,
-            slice.id
+        /**
+         * Units of a slice that left and are not accounted for yet. Its
+         * auto-default consumes (ONE_WAY) or returns (TWO_WAY) these and no
+         * more. Units that never left the shelf were neither used up nor
+         * brought back: consuming them would destroy stock (and, on a kit
+         * slice, take them out of the kit), and returning them would log a
+         * return for units that never went out.
+         */
+        const unitsStillOutOn = (slice: (typeof qtyTrackedSlices)[number]) =>
+          Math.max(
+            0,
+            resolveSentUnits(slice) - (accountedBySliceId.get(slice.id) ?? 0)
           );
+
+        /**
+         * Assets with at least one slice that has units still out. An
+         * asset-level explicit disposition names no slice, so it goes to the
+         * first slice of its asset that has units out. When none has, it falls
+         * back to the first slice, where the over-claim guard below refuses it
+         * rather than letting the operator's numbers drop silently.
+         */
+        const assetIdsWithUnitsStillOut = new Set(
+          qtyTrackedSlices
+            .filter((slice) => unitsStillOutOn(slice) > 0)
+            .map((slice) => slice.assetId)
+        );
+
+        for (const slice of qtyTrackedSlices) {
+          const sliceRemaining = checkinRemaining.bySlice.get(slice.id) ?? 0;
           if (sliceRemaining <= 0) continue; // Already reconciled.
 
           // Cap by BOTH the slice's own remaining AND the asset-level
@@ -6292,61 +7459,72 @@ export async function checkinBooking({
           const cap = Math.min(sliceRemaining, assetCap);
           if (cap <= 0) continue;
 
+          const unitsStillOut = unitsStillOutOn(slice);
+          // The most any disposition may account for on this slice: what the
+          // pool can cover AND what actually left and is not back yet.
+          const claimable = Math.min(cap, unitsStillOut);
+
           // Resolve the effective disposition: explicit-by-slice wins;
-          // else an asset-level explicit applied to ONE slice only; else
-          // the auto-default based on consumptionType (capped to `cap`).
+          // else an asset-level explicit applied to ONE slice only (the
+          // first with units still out); else the auto-default based on
+          // consumptionType (capped to `claimable`).
           let explicit = explicitByBookingAssetId.get(slice.id);
           if (!explicit) {
             const assetExplicit = explicitByAssetId.get(slice.assetId);
             if (
               assetExplicit &&
-              !consumedAssetLevelExplicit.has(slice.assetId)
+              !consumedAssetLevelExplicit.has(slice.assetId) &&
+              (unitsStillOut > 0 ||
+                !assetIdsWithUnitsStillOut.has(slice.assetId))
             ) {
               explicit = assetExplicit;
               consumedAssetLevelExplicit.add(slice.assetId);
             }
           }
 
-          /**
-           * Units of a ONE_WAY slice that left and are not accounted for yet.
-           * Its auto-default consumes these and no more: units that never left
-           * the shelf were not used up, and consuming them would destroy stock
-           * (and, on a kit slice, take them out of the kit).
-           */
-          const unitsStillOut = Math.max(
-            0,
-            unitsSentOutOnSlice(
-              slice,
-              remainingToCheckOutBySlice.get(slice.id) ?? 0
-            ) - (accountedBySliceId.get(slice.id) ?? 0)
-          );
-
           const disposition: CheckinDispositionInput = explicit ?? {
             assetId: slice.assetId,
-            // Auto-default never claims more than `cap`, the most the pool can
-            // cover, so it can't throw on legacy-NULL-reduced pools.
+            // Auto-default never claims more than `claimable`, so it never
+            // trips the over-claim guard below.
             ...(slice.consumptionType === "ONE_WAY"
-              ? { consumed: Math.min(cap, unitsStillOut) }
-              : { returned: cap }),
+              ? { consumed: claimable }
+              : { returned: claimable }),
           };
 
           const claimed = sumDisposition(disposition);
           if (claimed === 0) {
             // An explicit disposition with no quantities ("leave pending"), or
-            // a ONE_WAY slice with nothing still out.
+            // a slice with nothing still out.
             continue;
           }
 
-          // Explicit dispositions that over-claim are a hard error (the
-          // caller asked for more than is available). The auto-default
-          // path is pre-clamped to `cap` above, so it never trips this.
-          if (claimed > cap) {
+          // An explicit disposition that over-claims is a hard error: the
+          // caller asked for more than the pool covers, or for units that
+          // never left (returning them would log a return that never
+          // happened; using them up would destroy stock still on the shelf).
+          if (claimed > claimable) {
             throw new ShelfError({
               cause: null,
               status: 400,
               label,
-              message: `Cannot check in ${claimed} units for "${slice.title}". Only ${cap} remaining on this booking.`,
+              message:
+                unitsStillOut === 0
+                  ? `Cannot check in "${slice.title}": none of its units are out on this booking.`
+                  : `Cannot check in ${claimed} units for "${slice.title}". Only ${claimable} are out on this booking.`,
               shouldBeCaptured: false,
+            });
+          }
+
+          // ConsumptionLog rows require an attributed user, so a check-in
+          // that has units to log needs one. A check-in with nothing to log
+          // on its quantity lines completes without it.
+          if (!userId) {
+            throw new ShelfError({
+              cause: null,
+              status: 400,
+              label,
+              message:
+                "Internal error: userId is required to check in a booking with quantity-tracked assets.",
             });
           }
 
@@ -6360,6 +7538,17 @@ export async function checkinBooking({
             (disposition.consumed ?? 0) +
             (disposition.lost ?? 0) +
             (disposition.damaged ?? 0);
+
+          if (poolDecrement > 0 && !stockChangesByAssetId.has(slice.assetId)) {
+            stockChangesByAssetId.set(slice.assetId, {
+              assetId: slice.assetId,
+              before: await readStockState(tx, {
+                assetId: slice.assetId,
+                organizationId,
+              }),
+              events: [],
+            });
+          }
 
           if (poolDecrement > 0) {
             const custodyAgg = await tx.custody.aggregate({
@@ -6389,49 +7578,7 @@ export async function checkinBooking({
               assetId: slice.assetId,
               category: "RETURN",
               quantity: disposition.returned!,
-              userId: userId!,
-              bookingId: id,
-              bookingAssetId: dispBookingAssetId,
-              // The location the slice's units left from: returned units go
-              // back there, used-up ones come off it.
-              locationId: slice.sourceLocationId,
-              tx,
-            });
-          }
-          if ((disposition.consumed ?? 0) > 0) {
-            await createConsumptionLog({
-              assetId: slice.assetId,
-              category: "CONSUME",
-              quantity: disposition.consumed!,
-              userId: userId!,
-              bookingId: id,
-              bookingAssetId: dispBookingAssetId,
-              // The location the slice's units left from: returned units go
-              // back there, used-up ones come off it.
-              locationId: slice.sourceLocationId,
-              tx,
-            });
-          }
-          if ((disposition.lost ?? 0) > 0) {
-            await createConsumptionLog({
-              assetId: slice.assetId,
-              category: "LOSS",
-              quantity: disposition.lost!,
-              userId: userId!,
-              bookingId: id,
-              bookingAssetId: dispBookingAssetId,
-              // The location the slice's units left from: returned units go
-              // back there, used-up ones come off it.
-              locationId: slice.sourceLocationId,
-              tx,
-            });
-          }
-          if ((disposition.damaged ?? 0) > 0) {
-            await createConsumptionLog({
-              assetId: slice.assetId,
-              category: "DAMAGE",
-              quantity: disposition.damaged!,
-              userId: userId!,
+              userId,
               bookingId: id,
               bookingAssetId: dispBookingAssetId,
               // The location the slice's units left from: returned units go
@@ -6453,7 +7600,7 @@ export async function checkinBooking({
             // through the sequential decrements.
             quantityChangeEvents.push({
               organizationId,
-              actorUserId: userId ?? null,
+              actorUserId: userId,
               action: "ASSET_QUANTITY_CHANGED",
               entityType: "ASSET",
               entityId: slice.assetId,
@@ -6492,6 +7639,19 @@ export async function checkinBooking({
               additionalData: { assetId: slice.assetId, bookingId: id },
             });
 
+            /**
+             * Ledger events for the destroyed units, tried first at the
+             * slice's source. The rows land where the reconcile actually
+             * took them from.
+             */
+            stockChangesByAssetId.get(slice.assetId)?.events?.push(
+              ...checkinStockEvents({
+                slice,
+                disposition,
+                bookingId: id,
+                bookingAssetId: dispBookingAssetId,
+              })
+            );
             if (slice.assetKitId) {
               destroyedUnitsByAssetKitId.set(
                 slice.assetKitId,
@@ -6521,6 +7681,14 @@ export async function checkinBooking({
           existing.lost += disposition.lost ?? 0;
           existing.damaged += disposition.damaged ?? 0;
           summaryByAssetId.set(slice.assetId, existing);
+        }
+
+        if (stockChangesByAssetId.size > 0) {
+          await recordStockChanges(tx, {
+            organizationId,
+            userId: userId!,
+            changes: [...stockChangesByAssetId.values()],
+          });
         }
 
         // Flush the accumulated pool-decrement audit events atomically with
@@ -6580,19 +7748,9 @@ export async function checkinBooking({
         }
 
         // Activity events: one BOOKING_CHECKED_IN per slice this check-in
-        // reconciles, which is the same scope as the marker write below (out,
-        // not yet back). A slice that never left, or came back on an earlier
-        // return, gets no event: `Asset.status` is global, so filtering by
-        // asset alone would also emit for a sibling slice and claim it came
-        // back now. Per-row `meta.quantity` is sourced from the pivot row
-        // (qty-tracked only via assetQtyMeta). Atomic with the booking status
-        // update for audit trail consistency.
-        const checkedInBookingAssets = bookingFound.bookingAssets.filter(
-          (ba) =>
-            assetsToCheckinSet.has(ba.asset.id) &&
-            Boolean(ba.checkedOutAt) &&
-            !ba.checkedInAt
-        );
+        // reconciles (see `checkedInBookingAssets`). Per-row `meta.quantity` is
+        // sourced from the pivot row (qty-tracked only via assetQtyMeta).
+        // Atomic with the booking status update for audit trail consistency.
         if (checkedInBookingAssets.length > 0) {
           await recordEvents(
             checkedInBookingAssets.map((ba) => ({
@@ -6635,9 +7793,8 @@ export async function checkinBooking({
          * every read of this booking's slices above, because emptying a
          * membership can merge its slice into a standalone sibling.
          *
-         * `userId` only narrows the type: without one, the guard at the top
-         * of this transaction refuses any check-in with units left to
-         * disposition, so nothing can have been destroyed.
+         * `userId` only narrows the type: the slice loop above refuses to log
+         * a disposition without one, so no units can have been destroyed.
          */
         if (userId && destroyedUnitsByAssetKitId.size > 0) {
           destroyedKitUnitsRef.value = await removeDestroyedUnitsFromKits(tx, {
@@ -6671,19 +7828,23 @@ export async function checkinBooking({
       { timeout: 15000 }
     );
 
+    /** The acting user wrapped for a note, read once for every note below. */
+    let actor: string | undefined;
+
     // Create status transition note
     if (userId) {
+      const actingUser = await getUserByID(userId, {
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          displayName: true,
+        } satisfies Prisma.UserSelect,
+      });
+      actor = wrapUserLinkForNote({ ...actingUser, id: userId });
+
       if (specificAssetIds && specificAssetIds.length > 0) {
         // Create enhanced completion message with asset details
-        const user = await getUserByID(userId, {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            displayName: true,
-          } satisfies Prisma.UserSelect,
-        });
-
         // Get asset and kit data for consistent formatting
         const assetsWithKitInfo = await db.asset.findMany({
           // eslint-disable-next-line local-rules/require-archived-at-check-on-asset-queries -- why: check-in note names assets already on the booking, archived ones included
@@ -6761,9 +7922,7 @@ export async function checkinBooking({
         await createSystemBookingNote({
           bookingId: updatedBooking.id,
           organizationId,
-          content: `${wrapUserLinkForNote(
-            user!
-          )} performed a partial check-in: ${itemsDescription}${bookingMethodClause(
+          content: `${actor} performed a partial check-in: ${itemsDescription}${bookingMethodClause(
             provenance,
             outstandingSliceIds(
               bookingFound.bookingAssets.filter((ba) =>
@@ -6800,26 +7959,29 @@ export async function checkinBooking({
           ),
         });
       }
+
+      await createWholeBookingAssetNotes({
+        line: completesPartialCheckin ? "completed check-in" : "checked in",
+        booking: updatedBooking,
+        organizationId,
+        userId,
+        actor,
+        provenance,
+        slices: checkedInBookingAssets.map((ba) => ({
+          id: ba.id,
+          assetId: ba.asset.id,
+        })),
+      });
     }
 
     /**
      * Per-asset notes for qty-tracked dispositions applied in this
-     * check-in. Wrapped in try/catch — activity logging must never
+     * check-in. Wrapped in try/catch: activity logging must never
      * fail a successful check-in. See the matching pattern in
      * `partialCheckinBooking` and `manage-assets`.
      */
-    if (userId && qtySummariesRef.value.length > 0) {
+    if (userId && actor && qtySummariesRef.value.length > 0) {
       try {
-        const actorUser = await getUserByID(userId, {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            displayName: true,
-          } satisfies Prisma.UserSelect,
-        });
-        const actor = wrapUserLinkForNote({ ...actorUser, id: userId });
-
         /**
          * Shared booking link — per-asset notes point back to the booking
          * so the asset's activity feed shows which booking consumed /
@@ -6958,9 +8120,9 @@ export async function checkinBooking({
       });
 
       await sendBookingEmailToAllRecipients({
+        eventType: "CHECKIN",
         recipients,
         booking: updatedBooking,
-        subject: `🎉 Booking complete (${updatedBooking.name}) - shelf.nu`,
         buildText: (textArgs) =>
           completedBookingEmailContent({
             ...textArgs,
@@ -6976,6 +8138,7 @@ export async function checkinBooking({
           `Your booking has been completed: "${updatedBooking.name}"`,
         hints,
         actor,
+        actorUserId: userId,
       });
     }
 
@@ -7257,12 +8420,13 @@ function buildQtyPerAssetCheckoutFragment(
     // Per-slice phrasing — dialog checkouts carry the exact BookingAsset id.
     if (s.bookingAssetId) {
       const sliceLabel = s.assetKitId
-        ? // SECURITY: `kitName` is free-form user input (Kit.name) spliced into
-          // note text that is rendered through Markdoc. Strip Markdoc delimiters
-          // so a kit named e.g. `X{% link to="javascript:..." /%}` cannot inject
-          // a live tag (stored XSS). Sanitize-at-write — see
+        ? // `kitName` is free-form user input (Kit.name), so it goes inside a
+          // `name` tag: delimiters stripped (no injected tag) and never bare
+          // text (a URL-shaped name never becomes a link). See
           // .claude/rules/sanitize-note-content-markdoc.md.
-          `in kit ${stripMarkdocDelimiters(s.kitName ?? "kit") || "kit"}`
+          `in kit ${wrapNameForNote(
+            stripMarkdocDelimiters(s.kitName) || "kit"
+          )}`
         : "standalone";
       // The unit rides on the slice total via `formatUnitCount` ("22 boxes");
       // the checked-out count stays a bare number so the phrase reads
@@ -7384,6 +8548,16 @@ export async function partialCheckinBooking({
         bareCheckinAssetIds.add(assetId);
       }
     }
+    /**
+     * Entries that name their slice go first. An entry that names none is
+     * spread over whatever room the asset's slices have left, read from the
+     * logs written so far, so it must run after the named entries of the same
+     * asset have written theirs. The sort is stable: entries keep their
+     * submitted order otherwise.
+     */
+    dispositions.sort(
+      (a, b) => Number(!a.bookingAssetId) - Number(!b.bookingAssetId)
+    );
 
     if (dispositions.length === 0) {
       throw new ShelfError({
@@ -7745,27 +8919,7 @@ export async function partialCheckinBooking({
         outstandingAssetIds.every((assetId) => providedAssetIds.has(assetId))
       ) {
         // No PartialBookingCheckin row: `checkinBooking` handles completion
-        // itself. The asset-side note says how this batch was made, as the
-        // provenance recorded it; the batch may have been scanned, selected
-        // from the list, or both. Resolved over the booking's own slices for
-        // the batch's assets, as the delegated events are: a bare asset-id
-        // payload names no slice itself.
-        const actor = wrapUserLinkForNote({ ...user, id: userId });
-        await createNotes({
-          content: `${actor} checked in the last items still out${bookingMethodClause(
-            provenance,
-            outstandingSliceIds(
-              bookingFound.bookingAssets.filter((ba) =>
-                effectiveAssetIds.includes(ba.assetId)
-              )
-            )
-          )}, which completed the booking.`,
-          type: "UPDATE",
-          userId,
-          assetIds: effectiveAssetIds,
-          organizationId,
-        });
-
+        // itself, and writes each returned asset's line once it commits.
         const completedBooking = await checkinBooking({
           id,
           organizationId,
@@ -7776,6 +8930,8 @@ export async function partialCheckinBooking({
           // The batch closes the booking through the full check-in, which
           // writes the events; the rows were still scanned or selected here.
           provenance,
+          // The asset lines say this batch completed the booking.
+          completesPartialCheckin: true,
         });
 
         return {
@@ -7886,10 +9042,12 @@ export async function partialCheckinBooking({
        * sorted id order, the order every other booking flow locks in. The
        * loop below walks `dispositions` in payload order, so locking as it goes
        * would let two sessions that share assets take the locks in reverse and
-       * deadlock. Its own lock call then re-acquires a row this transaction
-       * already holds, which only re-reads it.
+       * deadlock. One statement takes every lock in that order and returns
+       * the rows; they are kept, and this session's own pool decrements are
+       * applied to them as it goes, so no disposition has to read its asset
+       * again.
        */
-      for (const assetId of [
+      const qtyAssetIdsInSession = [
         ...new Set(
           dispositions
             .filter(
@@ -7897,68 +9055,132 @@ export async function partialCheckinBooking({
             )
             .map((d) => d.assetId)
         ),
-      ].sort()) {
-        await lockAssetForQuantityUpdate(tx, assetId, organizationId);
+      ].sort();
+      const lockedAssetById = await lockAssetRowsForQuantityUpdate(
+        tx,
+        qtyAssetIdsInSession,
+        organizationId
+      );
+
+      /**
+       * The booking's slices as they stand under the locks. The booking was
+       * loaded before the transaction, and a check-out of the same booking
+       * that commits in between changes what a slice sent, where it left from
+       * and whether it is still out. Everything below that sizes, places or
+       * settles a slice reads these rows.
+       */
+      const dispatchBySliceId = new Map(
+        (qtyAssetIdsInSession.length > 0
+          ? await tx.bookingAsset.findMany({
+              where: { bookingId: id, assetId: { in: qtyAssetIdsInSession } },
+              select: {
+                id: true,
+                quantity: true,
+                checkedOutAt: true,
+                checkedOutQuantity: true,
+                checkedInAt: true,
+                sourceLocationId: true,
+                sourceKitId: true,
+              },
+            })
+          : []
+        ).map((row) => [row.id, row])
+      );
+      const lockedSlices = bookingFound.bookingAssets.map((slice) => ({
+        ...slice,
+        ...dispatchBySliceId.get(slice.id),
+      }));
+
+      /**
+       * Units still to check in, read once under the locks. The asset's
+       * figure is counted down as each disposition claims units (see
+       * `computeBookingCheckinRemaining` for why that matches a fresh read).
+       */
+      const checkinRemaining = await computeBookingCheckinRemaining(
+        tx,
+        id,
+        qtyAssetIdsInSession
+      );
+
+      /**
+       * Units each asset has in custody, for the pool-drain guard. Read once
+       * under the locks: nothing in this transaction moves custody.
+       */
+      const custodyUnitsByAssetId = new Map<string, number>();
+      if (qtyAssetIdsInSession.length > 0) {
+        const custodyGroups = (await tx.custody.groupBy({
+          by: ["assetId"],
+          where: { assetId: { in: qtyAssetIdsInSession } },
+          _sum: { quantity: true },
+        })) as Array<{
+          assetId: string;
+          _sum: { quantity: number | null } | null;
+        }>;
+        for (const group of custodyGroups) {
+          custodyUnitsByAssetId.set(group.assetId, group._sum?.quantity ?? 0);
+        }
       }
 
       /**
-       * What each bare-scanned asset's slices that went out can still check
-       * out, to size the units they sent. A bare scan of a consumable is
-       * defaulted below to the units still out, never to units that stayed on
-       * the shelf. Read once for the session, under the locks above.
+       * Units logged on this booking before this session, for the assets that
+       * hold a kit slice. Read once, under the locks and before this session
+       * writes any log, so a concurrent session cannot slip in between.
        */
-      const bareScanRemainingToCheckOutBySlice =
-        await computeBookingAssetsSliceRemainingToCheckOut(
-          tx,
-          id,
-          bookingFound.bookingAssets
-            .filter(
-              (slice) =>
-                bareCheckinAssetIds.has(slice.assetId) && slice.checkedOutAt
-            )
-            .map((slice) => slice.id)
-        );
+      const kitHoldingAssetIds = qtyAssetIdsInSession.filter((assetId) =>
+        qtyAssetIdsWithKitSlice.has(assetId)
+      );
+      if (kitHoldingAssetIds.length > 0) {
+        const priorLogs = (await tx.consumptionLog.findMany({
+          where: {
+            bookingId: id,
+            assetId: { in: kitHoldingAssetIds },
+            category: { in: [...CHECKIN_DISPOSITION_CATEGORIES] },
+          },
+          select: { assetId: true, bookingAssetId: true, quantity: true },
+        })) as Array<{
+          assetId: string;
+          bookingAssetId: string | null;
+          quantity: number;
+        }>;
+        for (const assetId of kitHoldingAssetIds) {
+          priorLogsByAssetId.set(
+            assetId,
+            priorLogs
+              .filter((log) => log.assetId === assetId)
+              .map(({ bookingAssetId, quantity }) => ({
+                bookingAssetId,
+                quantity,
+              }))
+          );
+        }
+      }
 
       for (const disp of dispositions) {
         if (assetTypeById.get(disp.assetId) !== AssetType.QUANTITY_TRACKED) {
           continue;
         }
 
-        const lockedAsset = await lockAssetForQuantityUpdate(
-          tx,
-          disp.assetId,
-          organizationId
-        );
-
-        // Read under the asset lock and before this session writes any log
-        // for the asset, so a concurrent session cannot slip in between.
-        if (
-          qtyAssetIdsWithKitSlice.has(disp.assetId) &&
-          !priorLogsByAssetId.has(disp.assetId)
-        ) {
-          priorLogsByAssetId.set(
-            disp.assetId,
-            await tx.consumptionLog.findMany({
-              where: {
-                bookingId: id,
-                assetId: disp.assetId,
-                category: { in: [...CHECKIN_DISPOSITION_CATEGORIES] },
-              },
-              select: { bookingAssetId: true, quantity: true },
-            })
-          );
+        const lockedAsset = lockedAssetById.get(disp.assetId);
+        if (!lockedAsset) {
+          // Unreachable: every quantity-tracked disposition's asset is in
+          // `qtyAssetIdsInSession`, and the lock throws a 404 for any it
+          // cannot find. Narrows the type for the code below.
+          throw new ShelfError({
+            cause: null,
+            status: 500,
+            label,
+            message: "Something went wrong while checking in the booking.",
+            additionalData: { assetId: disp.assetId, bookingId: id },
+          });
         }
 
         /**
-         * Re-query remaining inside the transaction, AFTER the lock. This
-         * closes the race with another check-in session that committed
-         * between our loader read and our tx start.
+         * Remaining as read under the lock, minus what this session already
+         * claimed. Reading inside the transaction closes the race with another
+         * check-in session that committed between our loader read and our tx
+         * start.
          */
-        const remaining = await computeBookingAssetRemaining(
-          tx,
-          id,
-          disp.assetId
-        );
+        const remaining = checkinRemaining.byAsset.get(disp.assetId) ?? 0;
 
         /**
          * Per-slice cap (Polish-7b): when the drawer targets a specific
@@ -7971,17 +9193,55 @@ export async function partialCheckinBooking({
          */
         let cap = remaining;
         if (disp.bookingAssetId) {
-          const sliceRemaining = await computeBookingAssetSliceRemaining(
-            tx,
-            id,
-            disp.bookingAssetId
-          );
+          const sliceRemaining =
+            checkinRemaining.bySlice.get(disp.bookingAssetId) ?? 0;
           cap = Math.min(cap, sliceRemaining);
         }
 
+        /**
+         * Units of the asset that left and are not accounted for yet. Only
+         * these can come back or have been used up: consuming units that
+         * never left the shelf would destroy stock (and on a kit slice leave
+         * the kit holding units the stock no longer has), and returning them
+         * would log a return for units that never went out. Mirrors the
+         * auto-default in `checkinBooking`.
+         *
+         * Every entry is held to this figure for the asset. One that names
+         * its slice is also held to what that slice still has out
+         * (`sliceStillOut`), so it cannot claim a sibling's units either.
+         */
+        const slicesOfAsset = lockedSlices.filter(
+          (slice) => slice.assetId === disp.assetId
+        );
+        const unitsStillOut = Math.max(
+          0,
+          slicesOfAsset.reduce(
+            (sum, slice) => sum + resolveSentUnits(slice),
+            0
+          ) -
+            (slicesOfAsset.reduce((sum, slice) => sum + slice.quantity, 0) -
+              remaining)
+        );
+
+        /**
+         * What the named slice still has out: the units it sent minus the
+         * logs tagged with it. `null` for an entry that names no slice.
+         */
+        const namedSlice = disp.bookingAssetId
+          ? slicesOfAsset.find((slice) => slice.id === disp.bookingAssetId)
+          : undefined;
+        const sliceStillOut = namedSlice
+          ? Math.max(
+              0,
+              resolveSentUnits(namedSlice) -
+                (namedSlice.quantity -
+                  (checkinRemaining.bySlice.get(namedSlice.id) ?? 0))
+            )
+          : null;
+
         // Bare scan of a QUANTITY_TRACKED asset (no explicit disposition):
-        // default to "all remaining" — return all for a returnable (TWO_WAY)
-        // asset, consume all for a consumable (ONE_WAY) one. Mirrors
+        // default to the units still out: return them for a returnable
+        // (TWO_WAY) asset, consume them for a consumable (ONE_WAY) one. Mirrors
         // checkinBooking's big-button default. Only bare ids reach here with a
         // zero disposition (the guard above rejects an explicit zero), so this
         // never overrides an operator's explicit returned/consumed split.
@@ -8001,42 +9261,19 @@ export async function partialCheckinBooking({
               shouldBeCaptured: false,
             });
           }
+          if (unitsStillOut === 0) {
+            throw new ShelfError({
+              cause: null,
+              status: 400,
+              label,
+              message: `Cannot check in "${lockedAsset.title}": none of its units are out on this booking.`,
+              shouldBeCaptured: false,
+            });
+          }
           if (lockedAsset.consumptionType === "ONE_WAY") {
-            /**
-             * Units of the asset that left and are not accounted for yet. Only
-             * these can have been used up: consuming units that never left
-             * the shelf would destroy stock, and on a kit slice leave the kit
-             * holding units the stock no longer has. Mirrors the ONE_WAY
-             * auto-default in `checkinBooking`.
-             */
-            const slices = bookingFound.bookingAssets.filter(
-              (slice) => slice.assetId === disp.assetId
-            );
-            const sentOut = slices.reduce(
-              (sum, slice) =>
-                sum +
-                unitsSentOutOnSlice(
-                  slice,
-                  bareScanRemainingToCheckOutBySlice.get(slice.id) ?? 0
-                ),
-              0
-            );
-            const logged =
-              slices.reduce((sum, slice) => sum + slice.quantity, 0) -
-              remaining;
-            const unitsStillOut = Math.max(0, sentOut - logged);
-            if (unitsStillOut === 0) {
-              throw new ShelfError({
-                cause: null,
-                status: 400,
-                label,
-                message: `Cannot check in "${lockedAsset.title}": none of its units are out on this booking.`,
-                shouldBeCaptured: false,
-              });
-            }
             disp.consumed = Math.min(cap, unitsStillOut);
           } else {
-            disp.returned = cap;
+            disp.returned = Math.min(cap, unitsStillOut);
           }
         }
 
@@ -8051,9 +9288,31 @@ export async function partialCheckinBooking({
             shouldBeCaptured: false,
           });
         }
+        const stillOut = Math.min(
+          unitsStillOut,
+          sliceStillOut ?? unitsStillOut
+        );
+        if (claimed > stillOut) {
+          throw new ShelfError({
+            cause: null,
+            status: 400,
+            label,
+            message: `Cannot check in ${claimed} units for "${lockedAsset.title}". Only ${stillOut} are out on this booking.`,
+            shouldBeCaptured: false,
+          });
+        }
 
         const poolDecrement =
           (disp.consumed ?? 0) + (disp.lost ?? 0) + (disp.damaged ?? 0);
+
+        /** The pool's stock before this disposition's write, for the ledger. */
+        const stockBefore =
+          poolDecrement > 0
+            ? await readStockState(tx, {
+                assetId: disp.assetId,
+                organizationId,
+              })
+            : null;
 
         /**
          * Pool-drain guard: `Asset.quantity` must stay ≥ current custody
@@ -8061,11 +9320,7 @@ export async function partialCheckinBooking({
          * the physical pool drop below what team members are holding.
          */
         if (poolDecrement > 0) {
-          const custodyAgg = await tx.custody.aggregate({
-            where: { assetId: disp.assetId },
-            _sum: { quantity: true },
-          });
-          const inCustody = custodyAgg._sum?.quantity ?? 0;
+          const inCustody = custodyUnitsByAssetId.get(disp.assetId) ?? 0;
           const projected = (lockedAsset.quantity ?? 0) - poolDecrement;
           if (projected < inCustody) {
             throw new ShelfError({
@@ -8078,25 +9333,45 @@ export async function partialCheckinBooking({
           }
         }
 
-        // One ConsumptionLog per non-zero category, all scoped to this booking.
-        // `bookingAssetId` carries per-row attribution when the caller knows
-        // the slice (drawer post-Polish-6); legacy callers leave it null and
-        // the loader's greedy-fill handles them on read.
-        const dispBookingAssetId = disp.bookingAssetId ?? null;
         /**
          * The slice these units belong to, for the location they left from.
-         * A disposition that names no slice (an older phone app) resolves
-         * only when the asset has a single slice on this booking.
+         * A disposition that names no slice (an older phone app, or a
+         * check-in that sends only asset ids) resolves when the asset has a
+         * single slice on this booking.
          */
-        const sourceSlice = sliceForDisposition(bookingFound.bookingAssets, {
+        const sourceSlice = sliceForDisposition(lockedSlices, {
           assetId: disp.assetId,
           bookingAssetId: disp.bookingAssetId,
         });
         /**
-         * Where used-up, lost and damaged units come off. With no single
-         * slice (untagged, several slices) the units are spread over the
-         * slices the way the readers will attribute the logs written below,
-         * so read the asset's earlier logs first, under the asset lock.
+         * The disposition as the logs record it: one share per slice, each
+         * tagged with its `bookingAssetId` where a slice can be found for it,
+         * so no reader has to guess later which slice the units came back to.
+         * Units beyond every slice's room have no slice to name and stay
+         * untagged.
+         *
+         * A disposition that names its slice, or whose asset has one slice
+         * here, is a single share. One that names none on an asset with
+         * several slices is split by {@link spreadUntaggedCheckin}, in the
+         * order every reader uses, against the asset's earlier logs.
+         */
+        let shares: Array<
+          UntaggedCheckinShare & {
+            slice: (typeof bookingFound.bookingAssets)[number] | null;
+          }
+        > = [
+          {
+            slice: sourceSlice,
+            bookingAssetId: disp.bookingAssetId ?? sourceSlice?.id ?? null,
+            returned: disp.returned ?? 0,
+            consumed: disp.consumed ?? 0,
+            lost: disp.lost ?? 0,
+            damaged: disp.damaged ?? 0,
+          },
+        ];
+        /**
+         * Where used-up, lost and damaged units come off: the manual source
+         * of each share's slice.
          */
         let placementSources = checkinPlacementSources({
           slice: sourceSlice,
@@ -8104,85 +9379,65 @@ export async function partialCheckinBooking({
           lost: disp.lost,
           damaged: disp.damaged,
         });
-        if (!sourceSlice && !disp.bookingAssetId && poolDecrement > 0) {
-          const priorLogs = await tx.consumptionLog.findMany({
-            where: {
-              bookingId: id,
-              assetId: disp.assetId,
-              category: { in: [...CHECKIN_DISPOSITION_CATEGORIES] },
-            },
-            select: { bookingAssetId: true, quantity: true },
-          });
-          placementSources = untaggedCheckinPlacementSources({
-            slices: bookingFound.bookingAssets.filter(
-              (ba) => ba.assetId === disp.assetId
-            ),
+        if (!sourceSlice && !disp.bookingAssetId) {
+          const assetSlices = lockedSlices.filter(
+            (ba) => ba.assetId === disp.assetId
+          );
+          // Everything logged for the asset so far: what was there before
+          // this session (read once under the locks) and what this session's
+          // earlier entries wrote. An asset with several slices always holds
+          // a kit slice, so both are kept for it.
+          const priorLogs = [
+            ...(priorLogsByAssetId.get(disp.assetId) ?? []),
+            ...(sessionLogsByAssetId.get(disp.assetId) ?? []),
+          ];
+          shares = spreadUntaggedCheckin({
+            slices: assetSlices,
             priorLogs,
             returned: disp.returned,
             consumed: disp.consumed,
             lost: disp.lost,
             damaged: disp.damaged,
+          }).map((share) => ({
+            ...share,
+            slice:
+              assetSlices.find((slice) => slice.id === share.bookingAssetId) ??
+              null,
+          }));
+          placementSources = placementSourcesForShares({
+            slices: assetSlices,
+            shares,
           });
         }
-        if ((disp.returned ?? 0) > 0) {
+
+        // One RETURN log per share. CONSUME / LOSS / DAMAGE are written with
+        // the stock ledger below.
+        for (const share of shares) {
+          if (share.returned <= 0) continue;
           await createConsumptionLog({
             assetId: disp.assetId,
             category: "RETURN",
-            quantity: disp.returned!,
+            quantity: share.returned,
             userId,
             bookingId: id,
-            bookingAssetId: dispBookingAssetId,
-            locationId: sourceSlice?.sourceLocationId ?? null,
-            tx,
-          });
-        }
-        if ((disp.consumed ?? 0) > 0) {
-          await createConsumptionLog({
-            assetId: disp.assetId,
-            category: "CONSUME",
-            quantity: disp.consumed!,
-            userId,
-            bookingId: id,
-            bookingAssetId: dispBookingAssetId,
-            locationId: sourceSlice?.sourceLocationId ?? null,
-            tx,
-          });
-        }
-        if ((disp.lost ?? 0) > 0) {
-          await createConsumptionLog({
-            assetId: disp.assetId,
-            category: "LOSS",
-            quantity: disp.lost!,
-            userId,
-            bookingId: id,
-            bookingAssetId: dispBookingAssetId,
-            locationId: sourceSlice?.sourceLocationId ?? null,
-            tx,
-          });
-        }
-        if ((disp.damaged ?? 0) > 0) {
-          await createConsumptionLog({
-            assetId: disp.assetId,
-            category: "DAMAGE",
-            quantity: disp.damaged!,
-            userId,
-            bookingId: id,
-            bookingAssetId: dispBookingAssetId,
-            locationId: sourceSlice?.sourceLocationId ?? null,
+            bookingAssetId: share.bookingAssetId,
+            locationId: share.slice?.sourceLocationId ?? null,
             tx,
           });
         }
 
         if (qtyAssetIdsWithKitSlice.has(disp.assetId)) {
           const sessionLogs = sessionLogsByAssetId.get(disp.assetId) ?? [];
-          for (const category of CHECKIN_DISPOSITION_CATEGORIES) {
-            const quantity = disp[CATEGORY_FIELD[category]] ?? 0;
-            if (quantity > 0) {
-              sessionLogs.push({
-                bookingAssetId: dispBookingAssetId,
-                category,
-                quantity,
-              });
+          for (const share of shares) {
+            for (const category of CHECKIN_DISPOSITION_CATEGORIES) {
+              const quantity = share[CATEGORY_FIELD[category]] ?? 0;
+              if (quantity > 0) {
+                sessionLogs.push({
+                  bookingAssetId: share.bookingAssetId,
+                  category,
+                  quantity,
+                });
+              }
             }
           }
           sessionLogsByAssetId.set(disp.assetId, sessionLogs);
@@ -8197,9 +9452,14 @@ export async function partialCheckinBooking({
             where: { id: disp.assetId },
             data: { quantity: { decrement: poolDecrement } },
           });
-          // Audit the stock drop. `lockedAsset` was freshly re-read per
-          // disposition, so from/to chains through sequential decrements when
-          // one asset has several dispositions.
+          // Keep the locked row in step with the write, so a later
+          // disposition of the same asset starts from the decremented pool.
+          lockedAssetById.set(disp.assetId, {
+            ...lockedAsset,
+            quantity: beforeQuantity - poolDecrement,
+          });
+          // Audit the stock drop. from/to chains through sequential
+          // decrements when one asset has several dispositions.
           quantityChangeEvents.push({
             organizationId,
             actorUserId: userId,
@@ -8229,9 +9489,39 @@ export async function partialCheckinBooking({
             context: "Partial check-in",
             additionalData: { assetId: disp.assetId, bookingId: id },
           });
+
+          /**
+           * Written per disposition, with the stock read before it
+           * (`stockBefore`), so each change is recorded against the stock it
+           * started from.
+           */
+          await recordStockChanges(tx, {
+            organizationId,
+            userId,
+            changes: [
+              {
+                assetId: disp.assetId,
+                before: stockBefore,
+                events: shares.flatMap((share) =>
+                  checkinStockEvents({
+                    slice: share.slice,
+                    disposition: share,
+                    bookingId: id,
+                    bookingAssetId: share.bookingAssetId,
+                  })
+                ),
+              },
+            ],
+          });
         }
 
         const pendingAfter = remaining - claimed;
+        // Count the claim off what is left for the asset: this disposition
+        // just wrote logs for exactly these units. A slice's remaining needs
+        // no count-down: a session names each slice at most once (repeated
+        // asset and slice pairs collapse above), and an entry that names no
+        // slice runs after the named ones and sizes its shares from the logs.
+        checkinRemaining.byAsset.set(disp.assetId, pendingAfter);
         if (pendingAfter === 0) {
           fullyReconciledQtyAssetIds.push(disp.assetId);
         }
@@ -8280,11 +9570,13 @@ export async function partialCheckinBooking({
           )
         ),
       ];
-      for (const assetId of qtyCheckinIds) {
-        const [otherBookings, custodyCount] = await Promise.all([
-          tx.bookingAsset.count({
+      // One grouped read per question for the whole batch, not one per asset.
+      if (qtyCheckinIds.length > 0) {
+        const [heldByOtherBookings, heldInCustody] = (await Promise.all([
+          tx.bookingAsset.groupBy({
+            by: ["assetId"],
             where: {
-              assetId,
+              assetId: { in: qtyCheckinIds },
               bookingId: { not: id },
               booking: {
                 status: {
@@ -8293,12 +9585,22 @@ export async function partialCheckinBooking({
               },
             },
           }),
-          tx.custody.count({ where: { assetId } }),
+          tx.custody.groupBy({
+            by: ["assetId"],
+            where: { assetId: { in: qtyCheckinIds } },
+          }),
+        ])) as [Array<{ assetId: string }>, Array<{ assetId: string }>];
+        const stillHeld = new Set([
+          ...heldByOtherBookings.map((row) => row.assetId),
+          ...heldInCustody.map((row) => row.assetId),
         ]);
-        if (otherBookings === 0 && custodyCount === 0) {
-          await tx.asset.update({
-            // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: `assetId` comes from `effectiveAssetIds` validated against the org-scoped booking assets earlier in partialCheckinBooking
-            where: { id: assetId },
+        const freedAssetIds = qtyCheckinIds.filter(
+          (assetId) => !stillHeld.has(assetId)
+        );
+        if (freedAssetIds.length > 0) {
+          await tx.asset.updateMany({
+            // Scope to the caller's org (cross-org IDOR defence).
+            where: { id: { in: freedAssetIds }, organizationId },
             data: { status: AssetStatus.AVAILABLE },
           });
         }
@@ -8359,7 +9661,7 @@ export async function partialCheckinBooking({
         string,
         (typeof bookingFound.bookingAssets)[number][]
       >();
-      for (const slice of bookingFound.bookingAssets) {
+      for (const slice of lockedSlices) {
         const bucket = bookingSlicesByAssetId.get(slice.assetId);
         if (bucket) {
           bucket.push(slice);
@@ -8408,22 +9710,6 @@ export async function partialCheckinBooking({
         ...new Set(qtySummaries.map((s) => s.assetId)),
       ];
       if (qtyAssetIdsTouched.length > 0) {
-        /**
-         * Units dispatched per slice = booked minus what is still checkoutable.
-         * {@link computeBookingAssetsSliceRemainingToCheckOut} is the reader
-         * every checkout surface already uses, including its all-at-once
-         * fallback, so a slice sent out by the button reports its whole
-         * quantity dispatched and settles exactly as it always has.
-         */
-        const remainingToCheckOutBySlice =
-          await computeBookingAssetsSliceRemainingToCheckOut(
-            tx,
-            id,
-            qtyAssetIdsTouched.flatMap((assetId) =>
-              (bookingSlicesByAssetId.get(assetId) ?? []).map((s) => s.id)
-            )
-          );
-
         const dispositionLogs = await tx.consumptionLog.findMany({
           where: {
             bookingId: id,
@@ -8466,17 +9752,12 @@ export async function partialCheckinBooking({
            * it booked. Sizing the two differently strands a kit either way.
            *
            * How a slice is sized, including a slice that never left, is
-           * {@link unitsSentOutOnSlice}.
+           * {@link resolveSentUnits}, the same reading the check-in receipt
+           * prints.
            */
           const owedBySlice = new Map<string, number>();
           for (const slice of slices) {
-            owedBySlice.set(
-              slice.id,
-              unitsSentOutOnSlice(
-                slice,
-                remainingToCheckOutBySlice.get(slice.id) ?? 0
-              )
-            );
+            owedBySlice.set(slice.id, resolveSentUnits(slice));
           }
 
           // Units this session destroyed out of each kit slice of the asset,
@@ -8590,17 +9871,19 @@ export async function partialCheckinBooking({
       }
 
       /**
-       * Slices this request never saw.
+       * Slices still out as the transaction sees them.
        *
-       * The booking was loaded before the transaction opened — several
-       * round-trips earlier — so a progressive checkout that committed in
-       * between is invisible to it, and releasing a kit whose gear left in that
-       * window is the failure this gate exists to prevent.
+       * The booking was loaded before the transaction opened, several
+       * round-trips earlier, so a check-out that committed in between is
+       * invisible to it: a slice it never saw, or one it calls returned that
+       * has gone out again. Releasing a kit whose gear left in that window is
+       * the failure this gate exists to prevent.
        *
        * Read as a VETO only: it runs when a kit is already a candidate, and
-       * only slices absent from the snapshot contribute. It can hold a kit
-       * back; it can never release one. So a read that comes back short leaves
-       * the decision exactly where the snapshot put it.
+       * every slice it finds can only hold a kit back, never release one. So
+       * a read that comes back short leaves the decision exactly where the
+       * loaded booking put it. Slices settled above are stamped before this
+       * read, so they are not in it.
        */
       if (kitIdsSettledHere.size > 0) {
         const stillOutNow = await tx.bookingAsset.findMany({
@@ -8623,6 +9906,13 @@ export async function partialCheckinBooking({
             },
           },
         });
+        // A slice the loaded booking knows but calls returned: it went out
+        // again since the load. Its kits are already resolved.
+        for (const slice of stillOutNow) {
+          for (const kitId of kitIdsBySliceId.get(slice.id) ?? []) {
+            kitIdsStillOut.add(kitId);
+          }
+        }
         const unseenSlices = stillOutNow.filter(
           (slice) => !sliceById.has(slice.id)
         );
@@ -8914,7 +10204,32 @@ export async function partialCheckinBooking({
         });
       }
 
-      if (txResult.individualAssetIds.length > 0) {
+      if (txResult.isComplete) {
+        // The batch that completes the booking says so on every asset it
+        // brought back, as the hand-over to `checkinBooking` above does: over
+        // the slices still out before this batch, so a re-scanned asset that
+        // came back earlier gets no line.
+        const returnedAssetIds = new Set([
+          ...txResult.individualAssetIds,
+          ...txResult.qtySummaries.map((s) => s.assetId),
+        ]);
+        await createWholeBookingAssetNotes({
+          line: "completed check-in",
+          booking: bookingFound,
+          organizationId,
+          userId,
+          actor,
+          provenance,
+          slices: bookingFound.bookingAssets
+            .filter(
+              (ba) =>
+                returnedAssetIds.has(ba.assetId) &&
+                Boolean(ba.checkedOutAt) &&
+                !ba.checkedInAt
+            )
+            .map((ba) => ({ id: ba.id, assetId: ba.assetId })),
+        });
+      } else if (txResult.individualAssetIds.length > 0) {
         await createNotes({
           content: `${actor} checked in via partial check-in on ${bookingLink}.`,
           type: "UPDATE",
@@ -9083,17 +10398,26 @@ export async function partialCheckinBooking({
     });
     // Counted per ASSET, not per slice: a quantity-tracked asset can hold a
     // standalone slice and several kit-driven ones on one booking, and
-    // `computeBookingAssetRemaining` already answers for all of them.
+    // the asset-level remaining already answers for all of them.
     const slicesByAssetId = new Map<string, typeof outstandingBookingAssets>();
     for (const ba of outstandingBookingAssets) {
       const slices = slicesByAssetId.get(ba.assetId);
       if (slices) slices.push(ba);
       else slicesByAssetId.set(ba.assetId, [ba]);
     }
+    const qtyRemaining = await computeBookingCheckinRemaining(
+      db,
+      id,
+      [...slicesByAssetId]
+        .filter(
+          ([, slices]) => slices[0].asset?.type === AssetType.QUANTITY_TRACKED
+        )
+        .map(([assetId]) => assetId)
+    );
     let remainingAssetCount = 0;
     for (const [assetId, slices] of slicesByAssetId) {
       if (slices[0].asset?.type === AssetType.QUANTITY_TRACKED) {
-        const rem = await computeBookingAssetRemaining(db, id, assetId);
+        const rem = qtyRemaining.byAsset.get(assetId) ?? 0;
         if (rem > 0 || slices.some(isSliceOutByMarker))
           remainingAssetCount += 1;
       } else if (slices.some(isIndividualSliceStillOut)) {
@@ -9339,6 +10663,21 @@ export async function partialCheckoutBooking({
         shouldBeCaptured: false,
       });
     }
+
+    /**
+     * The expired-reservation gate, for the first scan of a RESERVED booking
+     * (the only batch that moves it out of RESERVED). A booking already
+     * underway is never "expired" here: OVERDUE is its own state.
+     */
+    const { isExpired } = resolveExpiredCheckoutState({
+      status: bookingFound.status,
+      from: bookingFound.from,
+      to: bookingFound.to,
+      intentChoice,
+      // A batch judges only its own items against the stored window; a new
+      // window for the whole booking is the full check-out's job.
+      allowReschedule: false,
+    });
 
     // Deduplicate booking assets — a single asset can appear on multiple
     // BookingAsset pivot rows for qty-tracked bookings (slices per kit /
@@ -9871,6 +11210,44 @@ export async function partialCheckoutBooking({
 
     const result = await db.$transaction(
       async (tx) => {
+        // Authoritative status check, under a row lock held until this
+        // transaction commits. The status read above happens outside it, so a
+        // concurrent archive, cancellation or revert to draft could otherwise
+        // commit in between and this write would land assets out on a closed
+        // booking (or overwrite an ARCHIVED one back to ONGOING/OVERDUE).
+        const lockedStatus = await lockBookingForStatusCheck(
+          tx,
+          id,
+          organizationId
+        );
+        assertBookingIsOpen({
+          status: lockedStatus,
+          operation: "check out",
+          bookingId: id,
+        });
+        if (lockedStatus === BookingStatus.DRAFT) {
+          throw new ShelfError({
+            cause: null,
+            label,
+            status: 400,
+            shouldBeCaptured: false,
+            message:
+              "The booking changed while you were checking it out. Reload it and try again.",
+            additionalData: { bookingId: id },
+          });
+        }
+        // The first scan moves a RESERVED booking out, so the approval gate
+        // runs here, before any unit is locked or claimed: a pending request
+        // is refused with nothing written. This is the phone scanner's way
+        // into ONGOING too, not only the web dialog's.
+        if (lockedStatus === BookingStatus.RESERVED) {
+          await assertRequestApprovedWithinTx(tx, {
+            bookingId: id,
+            organizationId,
+            actorUserId: userId,
+          });
+        }
+
         /**
          * Wave B: per-disposition qty-tracked loop. Mirrors the partial-checkin
          * row-lock pattern — lock → re-read remaining inside tx → enforce cap →
@@ -10091,7 +11468,7 @@ export async function partialCheckoutBooking({
           if (disp.bookingAssetId) {
             // Checkout-side per-slice remaining: booked − prior
             // `PartialBookingCheckout` claims attributed to THIS slice. Must NOT
-            // use the check-IN helper (`computeBookingAssetSliceRemaining`), which
+            // use the check-IN helper (`computeBookingCheckinRemaining`), which
             // only subtracts return `ConsumptionLog`s and would let a slice with
             // prior checkouts be over-claimed here — and would mis-report the
             // note's per-slice "still booked" (which reuses this value below).
@@ -10598,11 +11975,25 @@ export async function partialCheckoutBooking({
           submission: sourceLocations,
         });
 
+        // Grouped by units for the same reason `checkoutBooking` groups its
+        // departures: `updateMany`'s `data` takes literals and cannot name a
+        // column, and a batch carries very few distinct counts (every
+        // INDIVIDUAL slice moves 1), so this is a handful of statements rather
+        // than one per scanned slice.
+        const sliceIdsByUnits = new Map<number, string[]>();
         for (const [sliceId, units] of unitsBySliceId) {
           if (units <= 0) continue;
+          const ids = sliceIdsByUnits.get(units);
+          if (ids) {
+            ids.push(sliceId);
+          } else {
+            sliceIdsByUnits.set(units, [sliceId]);
+          }
+        }
+        for (const [units, sliceIds] of sliceIdsByUnits) {
           await tx.bookingAsset.updateMany({
             // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: slice ids come from this booking's own rows, loaded org-scoped by this action's booking lookup
-            where: { id: sliceId, bookingId: id },
+            where: { id: { in: sliceIds }, bookingId: id },
             data: { checkedOutQuantity: { increment: units } },
           });
         }
@@ -10722,14 +12113,14 @@ export async function partialCheckoutBooking({
         }
 
         // First scan marks the booking checked out: RESERVED → ONGOING/OVERDUE.
+        // Decided on the locked status: a concurrent first scan may already
+        // have moved it on.
         let bookingStatusChanged = false;
-        if (bookingFound.status === BookingStatus.RESERVED) {
-          const expired = bookingFound.to
-            ? isBookingExpired({ to: bookingFound.to })
-            : false;
-
+        if (lockedStatus === BookingStatus.RESERVED) {
+          // `isExpired` was settled up front by `resolveExpiredCheckoutState`;
+          // the approval gate ran right after the booking lock.
           const transitionData: Prisma.BookingUpdateInput = {
-            status: expired ? BookingStatus.OVERDUE : BookingStatus.ONGOING,
+            status: isExpired ? BookingStatus.OVERDUE : BookingStatus.ONGOING,
           };
 
           // Early checkout: if the booking hasn't started yet and the user chose
@@ -10850,9 +12241,7 @@ export async function partialCheckoutBooking({
 
         const statusNote = bookingStatusChanged
           ? ` and checked out the booking (status changed to ${
-              bookingFound.to && isBookingExpired({ to: bookingFound.to })
-                ? "Overdue"
-                : "Ongoing"
+              isExpired ? "Overdue" : "Ongoing"
             })`
           : "";
 
@@ -11075,14 +12464,13 @@ export async function partialCheckoutBooking({
 
       await cancelScheduler(bookingFound);
 
-      const expired = bookingFound.to
-        ? isBookingExpired({ to: bookingFound.to })
-        : false;
-      if (!expired && bookingFound.to) {
+      const effectiveTo = bookingFound.to;
+      if (!isExpired && effectiveTo) {
         await scheduleCheckinReminderForBooking(
-          { id: bookingFound.id, to: bookingFound.to },
+          { id: bookingFound.id, to: effectiveTo },
           hints,
-          organizationId
+          organizationId,
+          userId
         );
       }
     }
@@ -11303,6 +12691,7 @@ export async function updateBookingAssets({
   kitSlices,
   skipBookingNote,
   access,
+  hints,
 }: Pick<Booking, "id" | "organizationId"> & {
   /**
    * The adding caller's access. Its add-items rule is checked against the
@@ -11310,6 +12699,8 @@ export async function updateBookingAssets({
    * the caller's add statuses after the route's own check still refuses.
    */
   access: RoleAccess;
+  /** Acting user's locale and time zone, for the day a pool refusal names. */
+  hints?: ClientHint;
   /**
    * Standalone assets to add (no kit attribution). Kit-driven rows are
    * supplied separately via `kitSlices` so the same asset can be both
@@ -11359,7 +12750,7 @@ export async function updateBookingAssets({
   skipBookingNote?: boolean;
 }) {
   try {
-    const { booking, addedAssetIds } = await db.$transaction(async (tx) => {
+    const { booking, addedAssetIds } = await assetBatchTx(async (tx) => {
       // Verify booking exists before inserting into the join table,
       // so a stale/deleted booking returns a proper 404 (P2025)
       // instead of a FK violation (P2003)
@@ -11613,15 +13004,18 @@ export async function updateBookingAssets({
 
           if (requestedQtyByAssetId.size > 0) {
             const assetById = new Map(validAssets.map((a) => [a.id, a]));
-            // Sorted for a deterministic global lock order (deadlock-safety) —
-            // matches `reserveBooking` / the checkout guard.
+            // The helper locks in sorted id order, a deterministic global lock
+            // order (deadlock-safety) that matches `reserveBooking` and the
+            // checkout guard.
             const affectedAssetIds = Array.from(
               requestedQtyByAssetId.keys()
             ).sort();
 
-            for (const assetId of affectedAssetIds) {
-              await lockAssetForQuantityUpdate(tx, assetId, organizationId);
-            }
+            await lockEveryAssetForQuantityUpdate(
+              tx,
+              affectedAssetIds,
+              organizationId
+            );
 
             // This booking's CURRENT standalone quantity per affected asset
             // (pre-upsert), so a reduction is recognized as directional and
@@ -11794,6 +13188,9 @@ export async function updateBookingAssets({
         from: b.from,
         to: b.to,
         tx,
+        hints,
+        userId,
+        revealOtherBookings: access.bookings.seeAll,
       });
 
       await Promise.all([
@@ -12121,12 +13518,31 @@ export async function createKitBookingNote({
   }
 }
 
+/**
+ * Moves a booking to ARCHIVED.
+ *
+ * Two entry points share this write. A plain archive takes a booking that is
+ * done ({@link isBookingArchivable}). "Discard draft" (`discardDraft: true`)
+ * takes only a DRAFT: it is how members without `booking:delete` drop a draft
+ * from their list while the record stays in the workspace history. Either way
+ * the caller has already checked `booking:archive` and ownership.
+ *
+ * @param args.id - The booking to archive
+ * @param args.organizationId - The caller's workspace; the booking must be in it
+ * @param args.userId - The actor, for the activity note and event
+ * @param args.discardDraft - Accept a DRAFT and nothing else
+ * @returns The archived booking
+ * @throws {ShelfError} 404 when the booking is not in the workspace, 400 when
+ *   its status cannot be archived through this entry point
+ */
 export async function archiveBooking({
   id,
   organizationId,
   userId,
+  discardDraft = false,
 }: Pick<Booking, "id" | "organizationId"> & {
   userId?: string;
+  discardDraft?: boolean;
 }) {
   try {
     const booking = await db.booking
@@ -12135,6 +13551,7 @@ export async function archiveBooking({
         select: {
           id: true,
           status: true,
+          approvedAt: true,
           to: true,
           activeSchedulerReference: true,
         },
@@ -12156,7 +13573,19 @@ export async function archiveBooking({
      * ONGOING/OVERDUE are rejected — their assets are still CHECKED_OUT.
      * @see {@link isBookingArchivable}
      */
-    if (!isBookingArchivable({ status: booking.status, to: booking.to })) {
+    if (discardDraft) {
+      if (booking.status !== BookingStatus.DRAFT) {
+        throw new ShelfError({
+          cause: null,
+          label,
+          status: 400,
+          shouldBeCaptured: false,
+          message: "Only draft bookings can be discarded.",
+        });
+      }
+    } else if (
+      !isBookingArchivable({ status: booking.status, to: booking.to })
+    ) {
       throw new ShelfError({
         cause: null,
         label,
@@ -12166,10 +13595,14 @@ export async function archiveBooking({
     }
 
     /**
-     * A booking archived straight from RESERVED was never checked in, so flag
-     * it: return-behaviour reports (Booking Compliance) exclude these.
+     * A booking archived before any check-out (a past-due RESERVED, or a
+     * discarded DRAFT) was never returned, so flag it: return-behaviour
+     * reports (Booking Compliance, returned-booking counts) and the lifecycle
+     * progress bar exclude these.
      */
-    const archivedWithoutCheckin = booking.status === BookingStatus.RESERVED;
+    const archivedWithoutCheckin =
+      booking.status === BookingStatus.RESERVED ||
+      booking.status === BookingStatus.DRAFT;
 
     /**
      * Guard the write on the status we just read. If a concurrent checkout
@@ -12208,6 +13641,9 @@ export async function archiveBooking({
       toStatus: BookingStatus.ARCHIVED,
       userId,
       custodianUserId: updatedBooking.custodianUserId || undefined,
+      fromPendingApproval: (
+        await pendingApprovalBookingIds({ organizationId, bookings: [booking] })
+      ).has(booking.id),
     });
 
     // Semantic event — complements BOOKING_STATUS_CHANGED for filtered queries.
@@ -12250,6 +13686,7 @@ export async function cancelBooking({
         select: {
           id: true,
           status: true,
+          approvedAt: true,
           bookingAssets: {
             include: {
               asset: {
@@ -12386,9 +13823,9 @@ export async function cancelBooking({
       });
 
       await sendBookingEmailToAllRecipients({
+        eventType: "CANCEL",
         recipients,
         booking,
-        subject: `❌ Booking cancelled (${booking.name}) - shelf.nu`,
         buildText: (textArgs) =>
           cancelledBookingEmailContent({
             ...textArgs,
@@ -12405,13 +13842,15 @@ export async function cancelBooking({
           `Your booking has been cancelled: "${booking.name}"`,
         hints,
         actor,
+        actorUserId: userId,
         templateProps: {
           cancellationReason: cancellationReason || undefined,
         },
       });
     }
 
-    // Add activity log for booking cancellation
+    // Add activity log for booking cancellation. A request cancelled before
+    // approval reads "Pending approval -> Cancelled".
     await createStatusTransitionNote({
       bookingId: booking.id,
       organizationId,
@@ -12419,6 +13858,12 @@ export async function cancelBooking({
       toStatus: BookingStatus.CANCELLED,
       userId,
       custodianUserId: booking.custodianUserId || undefined,
+      fromPendingApproval: (
+        await pendingApprovalBookingIds({
+          organizationId,
+          bookings: [bookingFound],
+        })
+      ).has(bookingFound.id),
     });
 
     // Semantic event — complements BOOKING_STATUS_CHANGED for filtered queries.
@@ -12450,21 +13895,366 @@ export async function cancelBooking({
   }
 }
 
+/**
+ * How many reservation requests wait for a decision, for the count on the
+ * Bookings menu. Zero when the workspace does not require approval or the
+ * viewer cannot approve, so nobody sees a number they cannot act on.
+ *
+ * @param args.organizationId - The current workspace
+ * @param args.userId - The viewer
+ * @param args.roles - The viewer's roles in the workspace
+ * @param args.settings - The workspace's approval switches
+ * @returns The number of pending requests whose end date has not passed;
+ *   0 when the count fails, which is logged
+ */
+export async function getPendingApprovalCount({
+  organizationId,
+  userId,
+  roles,
+  settings,
+}: {
+  organizationId: Organization["id"];
+  userId: User["id"];
+  roles: OrganizationRoles[];
+  settings: Partial<BookingApprovalSwitches> | null | undefined;
+}): Promise<number> {
+  if (!isBookingApprovalEnabled(settings)) return 0;
+  try {
+    const mayApprove = await hasPermission({
+      organizationId,
+      userId,
+      roles,
+      // why: no workspace switch grants this action.
+      workspace: null,
+      entity: PermissionEntity.booking,
+      action: PermissionAction.approve,
+    });
+    if (!mayApprove) return 0;
+    return await db.booking.count({
+      where: {
+        organizationId,
+        status: BookingStatus.RESERVED,
+        approvedAt: null,
+        // A request whose end date passed is dead, not waiting: the Expired
+        // option lists it, the count does not.
+        to: { gte: new Date() },
+      },
+    });
+  } catch (cause) {
+    // A failed count costs the menu badge, never the page that loads it.
+    Logger.error(
+      new ShelfError({
+        cause,
+        message: "Could not count the booking requests waiting.",
+        label,
+        additionalData: { organizationId, userId },
+      })
+    );
+    return 0;
+  }
+}
+
+/**
+ * Approves a pending booking reservation request.
+ *
+ * Only meaningful in orgs with approval on for a role: stamps
+ * `approvedAt`/`approvedById` on a RESERVED booking whose approval is still
+ * missing, writes an activity note, and emails the custodian (and other
+ * configured recipients). Status does not change: RESERVED already holds
+ * the assets; approval only unlocks checkout.
+ *
+ * @param args.id - Booking to approve; must be RESERVED and unapproved.
+ * @param args.organizationId - Org the booking must belong to.
+ * @param args.userId - The approver, recorded on the booking and the note.
+ * @param args.hints - Client hints, used to render dates in the email.
+ * @throws {ShelfError} 400 when the booking is not an unapproved reservation,
+ *   including when another approver got there first.
+ */
+export async function approveBooking({
+  id,
+  organizationId,
+  userId,
+  hints,
+  reviewedVersion,
+}: Pick<Booking, "id" | "organizationId"> & {
+  userId: User["id"];
+  hints: ClientHint;
+  /**
+   * The request version the approver saw (`readBookingRequestVersion`): the
+   * booking's `updatedAt` with every slice and model reservation, so any
+   * change to the request is caught whichever write made it, including a
+   * request sent back, edited and submitted again. Checked under the booking
+   * row lock. Approve is the only way a request is approved, and always
+   * carries it.
+   */
+  reviewedVersion: string;
+}) {
+  try {
+    const [settings, bookingFound] = await Promise.all([
+      db.bookingSettings.findUnique({
+        where: { organizationId },
+        select: BOOKING_APPROVAL_SWITCHES_SELECT,
+      }),
+      db.booking
+        .findUniqueOrThrow({
+          where: { id, organizationId },
+          select: {
+            id: true,
+            status: true,
+            approvedAt: true,
+            to: true,
+          },
+        })
+        .catch((cause) => {
+          throw new ShelfError({
+            cause,
+            label,
+            message:
+              "Booking not found, are you sure it exists in current workspace?",
+            shouldBeCaptured: !isNotFoundError(cause),
+          });
+        }),
+    ]);
+
+    if (!isBookingApprovalEnabled(settings)) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        status: 400,
+        shouldBeCaptured: false,
+        message:
+          "This workspace does not require booking approval, so there is nothing to approve.",
+      });
+    }
+
+    if (bookingFound.status !== BookingStatus.RESERVED) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        status: 400,
+        shouldBeCaptured: false,
+        message: `Only reserved bookings can be approved. This booking is ${bookingFound.status.toLowerCase()}.`,
+        additionalData: { bookingId: id, status: bookingFound.status },
+      });
+    }
+
+    if (bookingFound.approvedAt !== null) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        status: 400,
+        shouldBeCaptured: false,
+        message: "This booking request has already been approved.",
+        additionalData: { bookingId: id },
+      });
+    }
+
+    // A request whose end date passed is over, not waiting: approving it would
+    // tell the custodian the gear can go out for a period already gone.
+    if (bookingFound.to < new Date()) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        status: 400,
+        shouldBeCaptured: false,
+        message:
+          "This booking request ended before it was approved. Cancel it, or send it back to draft so new dates can be picked.",
+        additionalData: { bookingId: id },
+      });
+    }
+
+    // Resolved before the write so the note can be composed inside the same
+    // transaction as the approval.
+    const approver = await getUserByID(userId, {
+      select: { id: true, ...USER_NAME_SELECT } satisfies Prisma.UserSelect,
+    });
+
+    /**
+     * Approval and its audit note commit together, and the write only matches a
+     * booking that is still an unapproved reservation.
+     *
+     * The status and `approvedAt` predicates are what serialise two approvers
+     * acting at once: the checks above are a read, so both callers can pass
+     * them, and an unconditional write would send the custodian two approval
+     * emails and leave two "approved the booking request" notes. Mirrors
+     * `archiveBooking`'s conditional write.
+     *
+     * The note is inside the transaction because a note failure after a
+     * committed approval is unrecoverable: checkout is already unlocked, the
+     * error reports the approval as failed, and a retry is refused by the
+     * already-approved guard above, so the audit trail loses the record
+     * permanently.
+     */
+    const approvedBooking = await db
+      .$transaction(async (tx) => {
+        // Under the row lock, so the request cannot change between this
+        // read and the approval below through any write that locks the
+        // booking first.
+        await lockBookingForStatusCheck(tx, bookingFound.id, organizationId);
+        const currentVersion = await readBookingRequestVersion(tx, {
+          bookingId: bookingFound.id,
+          organizationId,
+        });
+        if (currentVersion !== reviewedVersion) {
+          throw new ShelfError({
+            cause: null,
+            label,
+            status: 400,
+            shouldBeCaptured: false,
+            message:
+              "This booking request changed since you opened it. Reload it and review it again before approving.",
+            additionalData: { bookingId: id },
+          });
+        }
+        const updated = await tx.booking.update({
+          // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: booking id already org-checked via findUniqueOrThrow({where:{id,organizationId}}) above; this is the write on that same proven id
+          where: {
+            id: bookingFound.id,
+            status: BookingStatus.RESERVED,
+            approvedAt: null,
+          },
+          data: {
+            approvedAt: new Date(),
+            approvedBy: { connect: { id: userId } },
+          },
+          include: BOOKING_INCLUDE_FOR_EMAIL,
+        });
+
+        // The stored status stays RESERVED, so no BOOKING_STATUS_CHANGED event:
+        // a system note reading as a status change for the requester, paired
+        // with the structured event reports count.
+        await createSystemBookingNote(
+          {
+            bookingId: updated.id,
+            organizationId,
+            content: `${wrapUserLinkForNote({
+              ...approver,
+              id: userId,
+            })} approved the booking request${approvalStatusClause()}`,
+          },
+          tx
+        );
+        await recordEvent(
+          {
+            organizationId,
+            actorUserId: userId,
+            action: "BOOKING_APPROVED",
+            entityType: "BOOKING",
+            entityId: updated.id,
+            bookingId: updated.id,
+          },
+          tx
+        );
+
+        return updated;
+      })
+      .catch((cause: unknown) => {
+        // Only "no row matched" means someone else approved first. Anything
+        // else (a lost connection, a failed note write) is a real failure and
+        // must surface as one rather than as a reassuring race message.
+        if (isNotFoundError(cause)) return null;
+        throw cause;
+      });
+
+    if (!approvedBooking) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        message:
+          "This booking changed or was approved by someone else just now. Please refresh to see its current state.",
+        additionalData: { bookingId: id, organizationId },
+        shouldBeCaptured: false,
+        status: 400,
+      });
+    }
+
+    // The approval is committed; a notification failure must not report a
+    // failed approval (mirrors the revert-to-draft email isolation).
+    try {
+      const recipients = await getBookingNotificationRecipients({
+        booking: approvedBooking,
+        eventType: "APPROVED",
+        organizationId,
+        editorUserId: userId,
+      });
+
+      if (recipients.length > 0) {
+        const custodian = approvedBooking.custodianUser
+          ? resolveUserDisplayName(approvedBooking.custodianUser)
+          : approvedBooking.custodianTeamMember?.name ?? "";
+
+        const actor = await resolveBookingEmailActor({
+          userId,
+          label: "Approved by",
+        });
+
+        await sendBookingEmailToAllRecipients({
+          eventType: "APPROVED",
+          recipients,
+          booking: approvedBooking,
+          buildText: (textArgs) =>
+            bookingApprovedEmailContent({
+              ...textArgs,
+              bookingName: approvedBooking.name,
+              assetsCount: approvedBooking._count.bookingAssets,
+              custodian,
+              from: approvedBooking.from!,
+              to: approvedBooking.to!,
+              bookingId: approvedBooking.id,
+              customEmailFooter: approvedBooking.organization.customEmailFooter,
+            }),
+          buildHeading: () =>
+            `Booking request approved for ${custodian}: "${approvedBooking.name}"`,
+          hints,
+          actor,
+          actorUserId: userId,
+        });
+      }
+    } catch (cause) {
+      Logger.error(
+        new ShelfError({
+          cause,
+          message:
+            "Failed to send the booking-approved notification emails. The booking itself was approved successfully.",
+          additionalData: { bookingId: approvedBooking.id, organizationId },
+          label,
+        })
+      );
+    }
+
+    return approvedBooking;
+  } catch (cause) {
+    throw new ShelfError({
+      cause,
+      label,
+      message: isLikeShelfError(cause)
+        ? cause.message
+        : "Something went wrong while approving the booking.",
+    });
+  }
+}
+
 export async function revertBookingToDraft({
   id,
   organizationId,
   userId,
   hints,
+  reason,
 }: Pick<Booking, "id" | "organizationId"> & {
   userId?: User["id"];
-  /** Acting user's client hints — fallback prefs for the notification emails. */
+  /** Acting user's client hints, the fallback prefs for the notification emails. */
   hints: ClientHint;
+  /**
+   * Why the booking is sent back, as the actor typed it. Shown in the
+   * custodian's email so they know what to change before resubmitting.
+   */
+  reason?: string;
 }) {
   try {
     const booking = await db.booking
       .findUniqueOrThrow({
         where: { id, organizationId },
-        select: { id: true, status: true },
+        select: { id: true, status: true, approvedAt: true },
       })
       .catch((cause) => {
         throw new ShelfError({
@@ -12487,16 +14277,49 @@ export async function revertBookingToDraft({
       });
     }
 
-    const draftBooking = await db.booking.update({
-      // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: booking id already org-checked via findUniqueOrThrow({where:{id,organizationId}}) at L2773; this is the write on that same proven id
-      where: { id: booking.id },
-      data: { status: BookingStatus.DRAFT },
-      // The custodian (and other notification recipients) are emailed below,
-      // so pull the same payload the other lifecycle emails use.
-      include: BOOKING_INCLUDE_FOR_EMAIL,
-    });
+    /**
+     * Guard the write on the RESERVED status just read. If a concurrent archive
+     * or check-out moved the booking on in between, the update matches no row
+     * and the revert is refused, instead of pulling an archived or checked-out
+     * booking back to DRAFT (where its `archivedWithoutCheckin` flag would
+     * linger on a booking that later goes out).
+     */
+    const draftBooking = await db.booking
+      .update({
+        // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: booking id already org-checked via findUniqueOrThrow({where:{id,organizationId}}) above; this is the write on that same proven id
+        where: { id: booking.id, status: BookingStatus.RESERVED },
+        // Clear any earlier approval: a reverted request must be re-approved
+        // after it is edited and re-reserved.
+        data: {
+          status: BookingStatus.DRAFT,
+          approvedAt: null,
+          approvedById: null,
+        },
+        // The custodian (and other notification recipients) are emailed below,
+        // so pull the same payload the other lifecycle emails use.
+        include: BOOKING_INCLUDE_FOR_EMAIL,
+      })
+      .catch((cause: unknown) => {
+        if (isNotFoundError(cause)) {
+          // `cause: null`: a not-found cause would set the status to 404.
+          throw new ShelfError({
+            cause: null,
+            label,
+            message:
+              "This booking's status changed before it could be reverted to draft. Please refresh and try again.",
+            status: 400,
+            shouldBeCaptured: false,
+            additionalData: { id, organizationId },
+          });
+        }
+        throw cause;
+      });
 
-    // Add activity log for booking revert to draft
+    // Add activity log for booking revert to draft. A request sent back
+    // before approval reads "Pending approval -> Draft".
+    const fromPendingApproval = (
+      await pendingApprovalBookingIds({ organizationId, bookings: [booking] })
+    ).has(booking.id);
     if (userId) {
       await createStatusTransitionNote({
         bookingId: draftBooking.id,
@@ -12505,6 +14328,7 @@ export async function revertBookingToDraft({
         toStatus: BookingStatus.DRAFT,
         userId,
         custodianUserId: draftBooking.custodianUserId || undefined,
+        fromPendingApproval,
       });
     } else {
       // System-initiated revert (fallback)
@@ -12514,6 +14338,7 @@ export async function revertBookingToDraft({
         fromStatus: booking.status,
         toStatus: BookingStatus.DRAFT,
         custodianUserId: draftBooking.custodianUserId || undefined,
+        fromPendingApproval,
       });
     }
 
@@ -12549,9 +14374,9 @@ export async function revertBookingToDraft({
         });
 
         await sendBookingEmailToAllRecipients({
+          eventType: "REVERT_TO_DRAFT",
           recipients,
           booking: draftBooking,
-          subject: `↩️ Booking reverted to draft (${draftBooking.name}) - shelf.nu`,
           buildText: (textArgs) =>
             revertedToDraftEmailContent({
               ...textArgs,
@@ -12562,11 +14387,14 @@ export async function revertBookingToDraft({
               to: draftBooking.to!,
               bookingId: draftBooking.id,
               customEmailFooter: draftBooking.organization.customEmailFooter,
+              reason,
             }),
           buildHeading: () =>
             `Your booking has been reverted to draft: "${draftBooking.name}"`,
           hints,
           actor,
+          actorUserId: userId,
+          templateProps: { revertReason: reason },
         });
       }
     } catch (cause) {
@@ -12594,32 +14422,67 @@ export async function revertBookingToDraft({
 }
 
 /**
- * Extends an ongoing or overdue booking to a new end date.
+ * How each direction of an end-date change reads: the activity note's verb,
+ * the email's actor line, and the booking event that words its email subject
+ * and push.
+ */
+const END_DATE_CHANGE_COPY = {
+  later: { verb: "extended", actorLabel: "Extended by", eventType: "EXTEND" },
+  earlier: {
+    verb: "shortened",
+    actorLabel: "Shortened by",
+    eventType: "SHORTEN",
+  },
+} as const satisfies Record<
+  "later" | "earlier",
+  {
+    verb: string;
+    actorLabel: BookingEmailActorLabel;
+    eventType: BookingEventType;
+  }
+>;
+
+/**
+ * Moves the end of an ongoing or overdue booking, later or earlier.
  *
- * @param params.id - The booking to extend
+ * Only the dates move: items stay checked out until they are checked in, and
+ * an item still out at the new end makes the booking overdue then.
+ *
+ * @param params.id - The booking whose end changes
  * @param params.organizationId - The caller's workspace; the lookup is scoped to it
  * @param params.newEndDate - The new live end (`to`); the planned end is left alone
  * @param params.hints - Client hints, for the note's dates, the check-in
  *   reminder and the scheduled overdue job
+ * @param params.prefs - The date preferences the caller parsed `newEndDate`
+ *   in; a refusal names the requested day in them, so it is the day the
+ *   person picked. Falls back to the preferences the hints suggest
  * @param params.userId - The caller
  * @param params.access - The caller's access, for the ownership gate
  * @param params.roles - Every role on the caller's membership, for the
  *   `booking:extend` grant
- * @returns The updated booking
+ * @returns The updated booking, with `jobsRescheduled: false` when the new end
+ *   is stored but its check-in reminder and overdue job could not be
+ *   scheduled, so the booking will not turn overdue on its own
  * @throws {ShelfError} 403 when the caller lacks `booking:extend` or does not
  *   own the booking
+ * @throws {ShelfError} 400 when `newEndDate` is not after the booking's start,
+ *   is not in the future, or equals the current end, when a later end overlaps
+ *   a reserved booking, or when the booking changed between the read and the
+ *   write (another end-date change landed, or the booking was closed)
  */
 export async function extendBooking({
   id,
   organizationId,
   newEndDate,
   hints,
+  prefs,
   userId,
   access,
   roles,
 }: Pick<Booking, "id" | "organizationId"> & {
   newEndDate: Date;
   hints: ClientHint;
+  prefs?: ResolvedFormatPrefs;
   userId: string;
   access: RoleAccess;
   roles: OrganizationRoles[];
@@ -12636,7 +14499,8 @@ export async function extendBooking({
           bookingAssets: {
             include: {
               // `type`, `assetModelId` and `title` feed the model guard that
-              // re-measures the booking against the extended window.
+              // re-measures the booking against the extended window;
+              // `unitOfMeasure` words a quantity shortfall.
               asset: {
                 select: {
                   id: true,
@@ -12644,6 +14508,7 @@ export async function extendBooking({
                   type: true,
                   assetModelId: true,
                   title: true,
+                  unitOfMeasure: true,
                 },
               },
             },
@@ -12670,6 +14535,7 @@ export async function extendBooking({
       userId,
       organizationId,
       roles,
+      workspace: access.workspaceGrants,
       entity: PermissionEntity.booking,
       action: PermissionAction.extend,
     });
@@ -12677,181 +14543,481 @@ export async function extendBooking({
       throw new ShelfError({
         cause: null,
         label: "Booking",
-        message: "You are not authorized to extend this booking.",
+        message:
+          "You are not authorized to change the end date of this booking.",
         status: 403,
         shouldBeCaptured: false,
       });
     }
 
-    validateBookingOwnership({ booking, userId, access, action: "extend" });
+    validateBookingOwnership({
+      booking,
+      userId,
+      access,
+      action: "change the end date of",
+    });
 
-    /** Extending booking is allowed only for these status */
-    const allowedStatus: BookingStatus[] = [
-      BookingStatus.ONGOING,
-      BookingStatus.OVERDUE,
-    ];
-
-    if (!allowedStatus.includes(booking.status)) {
-      throw new ShelfError({
-        cause: null,
-        label,
-        message: "Extending booking is not allowed for current status.",
-      });
-    }
-
-    /** Get assets that have been returned via partial check-in */
-    const checkedInAssetIds = booking.partialCheckins.flatMap(
-      (checkin) => checkin.assetIds
-    );
-
-    /** Filter to only assets that are actively checked out (not returned) */
-    const activeAssets = booking.bookingAssets
-      .map((ba) => ba.asset)
-      .filter(
-        (asset) =>
-          (asset.status === AssetStatus.CHECKED_OUT ||
-            asset.status === AssetStatus.IN_CUSTODY) &&
-          !checkedInAssetIds.includes(asset.id)
-      );
-
-    /**
-     * Kit memberships this booking still has out, read from the slice markers.
-     *
-     * A kit is one physical case, so one still out stays exclusive to this
-     * booking through the extension. The markers answer for quantity-tracked
-     * members too, whose asset status only flips to CHECKED_OUT once every unit
-     * booked on the asset has left.
-     */
-    const kitMembershipIdsStillOut = booking.bookingAssets.flatMap((ba) =>
-      ba.assetKitId && ba.checkedOutAt && !ba.checkedInAt ? [ba.assetKitId] : []
-    );
-
-    /** Validate that there are still active assets to extend the booking for */
-    if (activeAssets.length === 0 && kitMembershipIdsStillOut.length === 0) {
+    if (!isExtendableStatus(booking.status)) {
       throw new ShelfError({
         cause: null,
         label,
         message:
-          "Cannot extend booking. All assets have been returned. Please complete the booking instead.",
+          "Changing the end date is not allowed for the current booking status.",
+      });
+    }
+
+    const movesLater = newEndDate > booking.to;
+    const copy = END_DATE_CHANGE_COPY[movesLater ? "later" : "earlier"];
+
+    if (newEndDate <= booking.from) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        message: "The new end date must be after the booking start.",
+        status: 400,
         shouldBeCaptured: false,
       });
     }
 
+    if (newEndDate <= new Date()) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        message: "The new end date must be in the future.",
+        status: 400,
+        shouldBeCaptured: false,
+      });
+    }
+
+    if (newEndDate.getTime() === booking.to.getTime()) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        message: "The booking already ends at that date.",
+        status: 400,
+        shouldBeCaptured: false,
+      });
+    }
+
+    /** Assets still out, not returned through partial check-in */
+    const activeAssets = getAssetsStillOutForExtend(
+      booking.bookingAssets.map((ba) => ba.asset),
+      booking.partialCheckins.flatMap((checkin) => checkin.assetIds)
+    );
+
+    /** Kit memberships still out, read from the slice markers */
+    const kitMembershipIdsStillOut = getKitMembershipIdsStillOut(
+      booking.bookingAssets
+    );
+
+    /** Quantity-tracked assets with units still out, read from the slice markers */
+    const quantityAssetIdsStillOut = new Set(
+      getQuantityAssetIdsStillOut({
+        assets: booking.bookingAssets.map((ba) => ba.asset),
+        slices: booking.bookingAssets,
+      })
+    );
+
+    if (
+      activeAssets.length === 0 &&
+      kitMembershipIdsStillOut.length === 0 &&
+      quantityAssetIdsStillOut.size === 0
+    ) {
+      throw new ShelfError({
+        cause: null,
+        label,
+        message:
+          "Cannot change the end date. All assets have been returned. Please complete the booking instead.",
+        shouldBeCaptured: false,
+      });
+    }
+
+    /** The preferences a refusal names the requested day in */
+    const refusalPrefs = prefs ?? resolveFormatPrefs(null, hints);
+
+    /** The answer when the booking moved on between the read above and the write */
+    const bookingChangedError = () =>
+      new ShelfError({
+        // `cause: null`: a Prisma not-found cause would turn this into a 404,
+        // and the booking does exist; its row just moved on.
+        cause: null,
+        label,
+        message:
+          "The booking changed while you were changing its end date. Reload it and try again.",
+        status: 400,
+        shouldBeCaptured: false,
+      });
+
     /** Wrap conflict detection and update in a transaction to prevent race conditions */
-    const updatedBooking = await db.$transaction(async (tx) => {
-      /**
-       * Every membership of the kits still out. A reservation holds a kit
-       * through any of its memberships, not only the ones this booking's slices
-       * point at.
-       */
-      let heldKitMembershipIds: string[] = [];
-      if (kitMembershipIdsStillOut.length > 0) {
-        const heldMemberships = await tx.assetKit.findMany({
-          where: { id: { in: kitMembershipIdsStillOut }, organizationId },
-          select: { kitId: true },
-        });
-        const heldKitIds = [...new Set(heldMemberships.map((m) => m.kitId))];
-        if (heldKitIds.length > 0) {
-          const memberships = await tx.assetKit.findMany({
-            where: { kitId: { in: heldKitIds }, organizationId },
-            select: { id: true },
+    const updatedBooking = await db.$transaction(
+      async (tx) => {
+        // The booking row is locked before any stock row, the order check-out
+        // and check-in take them in, so a check-in of this booking and this
+        // change queue behind each other instead of deadlocking.
+        const lockedStatus = await lockBookingForStatusCheck(
+          tx,
+          booking.id,
+          organizationId
+        );
+        if (lockedStatus !== booking.status) throw bookingChangedError();
+
+        // A later end asks for more than was approved: refused for a member
+        // whose own reservations need approval (see `applyRequestGrowthRule`).
+        if (movesLater) {
+          await applyRequestGrowthRule(tx, {
+            bookingId: booking.id,
+            organizationId,
+            actorUserId: userId,
           });
-          heldKitMembershipIds = memberships.map((m) => m.id);
+        }
+
+        // Only a later end adds time to the booking's window; an earlier end
+        // shrinks it and cannot overlap anything it did not already overlap.
+        if (movesLater) {
+          /**
+           * Every membership of the kits still out. A reservation holds a kit
+           * through any of its memberships, not only the ones this booking's
+           * slices point at.
+           */
+          const heldKits = await resolveHeldKits({
+            client: tx,
+            organizationId,
+            membershipIdsStillOut: kitMembershipIdsStillOut,
+          });
+
+          /**
+           * Reservations starting inside the added days that hold any of the
+           * same assets by name, or any membership of a kit still out. Each
+           * names the shared items, so the refusal tells the person what to
+           * free. A quantity-tracked asset is a pool, not a name: two bookings
+           * holding units of it clash only when the pool runs short, which is
+           * measured separately below.
+           */
+          const clashingBookings: ClashingBooking[] =
+            await findClashingReservations({
+              client: tx,
+              organizationId,
+              bookingId: booking.id,
+              activeAssetIds: activeAssets
+                .filter((a) => a.type !== AssetType.QUANTITY_TRACKED)
+                .map((a) => a.id),
+              heldKits,
+              after: booking.to,
+              until: newEndDate,
+              // A member who may not see other bookings learns what to free,
+              // not whose booking it is, unless it is their own.
+              viewer: { userId, seesAllBookings: access.bookings.seeAll },
+            });
+
+          if (clashingBookings.length > 0) {
+            throw new ShelfError({
+              cause: null,
+              label,
+              message: `Can't extend to ${formatDate(
+                newEndDate,
+                refusalPrefs
+              )}. These bookings reserve items this booking still has out:`,
+              additionalData: {
+                clashingBookings,
+                // The first clash starts here; a later end before it is free
+                // of named-item clashes.
+                freeUntil: earliestClashStart(clashingBookings),
+              },
+              status: 400,
+              shouldBeCaptured: false,
+            });
+          }
+
+          /**
+           * Quantity-tracked units this booking still has out, measured
+           * against the pool over the added days: the units other bookings
+           * reserve or hold out in that window, at their busiest instant, plus
+           * custody and kit allocations, must leave room for these. This
+           * booking's own claim is excluded from the read, so it competes
+           * against everyone else and not against itself.
+           */
+          // Units held through a kit are already taken off the pool as the
+          // kit's allocation; counting them here would deduct them twice. Only
+          // slices still out keep units away past the current end. A partly
+          // checked-out slice claims all of its units: the ones not yet out
+          // stay reserved to this booking until it ends.
+          const countedSlices = booking.bookingAssets.filter(
+            (ba) =>
+              quantityAssetIdsStillOut.has(ba.assetId) &&
+              !ba.assetKitId &&
+              ba.checkedOutAt &&
+              !ba.checkedInAt
+          );
+          const quantityUnitsOut = new Map<
+            string,
+            { units: number; title: string; unit: string | null }
+          >();
+          if (countedSlices.length > 0) {
+            const countedAssetIds = [
+              ...new Set(countedSlices.map((ba) => ba.assetId)),
+            ];
+            // Units already back through a partial check-in, consumed, lost or
+            // damaged are no longer out, so they ask nothing of the pool.
+            const returnLogs = await tx.consumptionLog.findMany({
+              where: {
+                bookingId: booking.id,
+                assetId: { in: countedAssetIds },
+                category: { in: [...RESERVATION_REDUCING_CATEGORIES] },
+              },
+              select: { assetId: true, bookingAssetId: true, quantity: true },
+            });
+            for (const assetId of countedAssetIds) {
+              // Attributed over the asset's full slice set, kit slices and
+              // returned ones included, the way the check-in paths do it: a
+              // log tagged to another slice stays there, and untagged units
+              // fill each slice only up to what it sent out.
+              const returnedBySlice = attributeDispositionsByBookingAsset({
+                bookingAssetRows: booking.bookingAssets
+                  .filter((ba) => ba.assetId === assetId)
+                  .map((ba) => ({
+                    id: ba.id,
+                    quantity: resolveSentUnits(ba),
+                    assetKitId: ba.assetKitId,
+                  })),
+                consumptionLogs: returnLogs.filter(
+                  (log) => log.assetId === assetId
+                ),
+              });
+              for (const ba of countedSlices) {
+                if (ba.assetId !== assetId) continue;
+                const units = Math.max(
+                  0,
+                  ba.quantity - (returnedBySlice.get(ba.id) ?? 0)
+                );
+                if (units === 0) continue;
+                const entry = quantityUnitsOut.get(assetId) ?? {
+                  units: 0,
+                  title: ba.asset.title,
+                  unit: ba.asset.unitOfMeasure,
+                };
+                entry.units += units;
+                quantityUnitsOut.set(assetId, entry);
+              }
+            }
+          }
+          if (quantityUnitsOut.size > 0) {
+            // Row locks on the pools, held to commit, so a reservation or
+            // check-out measuring the same pool waits for this end date to
+            // land instead of both committing against one stale read. Taken in
+            // sorted id order, like every other multi-pool locker, so two
+            // transactions over the same pools cannot deadlock.
+            await lockEveryAssetForQuantityUpdate(
+              tx,
+              [...quantityUnitsOut.keys()],
+              organizationId
+            );
+            const availabilityByAsset = await getAssetAvailabilityBatch(
+              [...quantityUnitsOut.keys()],
+              {
+                organizationId,
+                window: {
+                  // What is already behind us cannot compete for these units:
+                  // an overdue booking's end lies in the past, and only the
+                  // days from now to the new end are being asked for.
+                  from: new Date(Math.max(booking.to.getTime(), Date.now())),
+                  to: newEndDate,
+                },
+                excludeBookingId: booking.id,
+                db: tx,
+              }
+            );
+            const short = [...quantityUnitsOut.entries()].flatMap(
+              ([assetId, { units, title, unit }]) => {
+                const availability = availabilityByAsset.get(assetId);
+                const free = Math.max(0, availability?.bookable ?? 0);
+                const total = availability?.total ?? 0;
+                return units > free
+                  ? [{ assetId, title, units, free, total, unit }]
+                  : [];
+              }
+            );
+            if (short.length > 0) {
+              const day = formatDate(newEndDate, refusalPrefs);
+              throw new ShelfError({
+                cause: null,
+                label,
+                message: `Can't extend to ${day}. Not enough units are free until then: ${short
+                  .map(
+                    (s) =>
+                      `"${s.title}" has ${s.units} ${
+                        s.unit || (s.units === 1 ? "unit" : "units")
+                      } out on this booking, but only ${s.free} of ${
+                        s.total
+                      } are free`
+                  )
+                  .join("; ")}.`,
+                additionalData: { quantityShortfalls: short },
+                status: 400,
+                shouldBeCaptured: false,
+              });
+            }
+          }
+
+          /**
+           * The days being added may overlap model reservations that other
+           * bookings hold, which the clash check above cannot see: a
+           * `BookingModelRequest` names no asset. Every INDIVIDUAL unit the
+           * booking holds by name is measured again against the pool from
+           * `booking.to` to `newEndDate`. The start is inclusive: a claim
+           * already running at the instant `booking.to` counts, because the
+           * booking holds its units through that instant too. Each claim counts
+           * until its own end, exclusive, so one that ends exactly at
+           * `booking.to` does not, and one that starts at `newEndDate` is never
+           * reached. This is one instant wider than the clash check above,
+           * which looks only at bookings that start strictly after
+           * `booking.to`. Claims lying entirely inside the days the booking
+           * already covers were measured when it was reserved and are not this
+           * change's business. Kit-driven rows are included: the later end
+           * takes the unit off the pool for the added days however it got onto
+           * the booking.
+           */
+          await assertModelUnitsNotReservedElsewhere({
+            assets: booking.bookingAssets
+              .filter((ba) => ba.asset.type === AssetType.INDIVIDUAL)
+              .map((ba) => ba.asset),
+            bookingId: booking.id,
+            bookingStatus: booking.status,
+            windowChanged: true,
+            organizationId,
+            from: booking.to,
+            to: newEndDate,
+            tx,
+            hints,
+            userId,
+            revealOtherBookings: access.bookings.seeAll,
+          });
+        }
+
+        // The row must still be exactly as read: an end-date change that
+        // landed between the read above and the lock leaves no row to update
+        // (the status is already checked under the lock). So
+        // the note and the events below, built from that read, describe the
+        // change this write made. The new end is in the future, so the live
+        // status reads ONGOING either way.
+        return tx.booking
+          .update({
+            where: {
+              id: booking.id,
+              organizationId,
+              status: booking.status,
+              to: booking.to,
+            },
+            data: {
+              status: BookingStatus.ONGOING,
+              /**
+               * Only the LIVE end date moves. `originalTo` holds the end date
+               * the booking was planned for, and the end can change only once
+               * the booking has started (ONGOING/OVERDUE), so the plan is
+               * already fixed: moving it here would erase the deadline the
+               * custodian actually agreed to, and with it every late return
+               * from Booking Compliance.
+               */
+              to: newEndDate,
+            },
+            include: BOOKING_INCLUDE_FOR_EMAIL,
+          })
+          .catch((cause) => {
+            if (isNotFoundError(cause)) throw bookingChangedError();
+            throw cause;
+          });
+      },
+      // The clash reads, pool locks and stock reads all run before the
+      // write, so a booking with several pools or kits needs more than
+      // Prisma's 5s default.
+      { timeout: RESERVATION_BATCH_TX_TIMEOUT_MS }
+    );
+
+    // The stored end has moved, so the check-in reminder (ONGOING) or the
+    // finished job chain (OVERDUE) no longer matches it: cancel the stored
+    // job and schedule the next one against the new end.
+    //
+    // This runs before the note and the emails, so a failed note never leaves
+    // a shortened booking on its old, later reminder. It is best-effort: the
+    // end is already committed, so a scheduler failure is logged and the note
+    // and emails still go out instead of failing a change that has happened.
+    // Nothing else moves a booking to OVERDUE, so the caller is told through
+    // `jobsRescheduled` and can warn the user that it will not turn overdue
+    // on its own.
+    let jobsRescheduled = true;
+    try {
+      // Another end-date change can commit after this one. The reminder
+      // belongs to the change whose end is stored now: it cancels the job
+      // stored now, and stores its own only if neither has moved on since.
+      const live = await db.booking.findUnique({
+        where: { id: booking.id, organizationId },
+        select: { to: true, activeSchedulerReference: true },
+      });
+      if (!live || live.to.getTime() === newEndDate.getTime()) {
+        const storedReference =
+          live?.activeSchedulerReference ?? booking.activeSchedulerReference;
+        await cancelScheduler({
+          id: booking.id,
+          activeSchedulerReference: storedReference,
+        });
+        const expected = {
+          to: newEndDate,
+          activeSchedulerReference: storedReference,
+        };
+
+        const { hours } = calcTimeDifference(newEndDate, new Date());
+
+        // Under an hour to the new end: schedule the overdue job first, then
+        // send the reminder now, so a failed reminder email never costs the
+        // overdue flip.
+        if (hours < 1) {
+          await scheduleNextBookingJob({
+            data: {
+              id: updatedBooking.id,
+              hints,
+              eventType: BOOKING_SCHEDULER_EVENTS_ENUM.overdueHandler,
+            },
+            when: newEndDate,
+            expected,
+          });
+
+          // The end-date change is this booking event's push; the reminder
+          // only emails
+          await sendCheckinReminder(
+            updatedBooking,
+            updatedBooking._count.bookingAssets,
+            hints,
+            updatedBooking.organizationId,
+            { push: false }
+          );
+        } else {
+          // A copy: `expected.to` must stay the stored end.
+          const when = new Date(newEndDate);
+          when.setHours(when.getHours() - 1);
+
+          await scheduleNextBookingJob({
+            data: {
+              id: updatedBooking.id,
+              hints,
+              eventType: BOOKING_SCHEDULER_EVENTS_ENUM.checkinReminder,
+            },
+            when,
+            expected,
+          });
         }
       }
-
-      const activeAssetsClause: Prisma.BookingAssetWhereInput = {
-        assetId: { in: activeAssets.map((a) => a.id) },
-      };
-
-      /** Checking if the booking period is clashing with any other booking containing the same active asset(s) or kit(s).*/
-      const clashingBookings: ClashingBooking[] = await tx.booking.findMany({
-        where: {
-          id: { not: booking.id },
-          organizationId,
-          status: {
-            in: [BookingStatus.RESERVED],
-          },
-          bookingAssets: {
-            some:
-              heldKitMembershipIds.length > 0
-                ? {
-                    OR: [
-                      activeAssetsClause,
-                      { assetKitId: { in: heldKitMembershipIds } },
-                    ],
-                  }
-                : activeAssetsClause,
-          },
-          // Check for bookings that start within the extension period
-          from: {
-            gt: booking.to,
-            lte: newEndDate,
-          },
-        },
-        select: { id: true, name: true },
-      });
-
-      if (clashingBookings?.length > 0) {
-        throw new ShelfError({
-          cause: null,
-          label,
+    } catch (cause) {
+      jobsRescheduled = false;
+      Logger.error(
+        new ShelfError({
+          cause,
           message:
-            "Cannot extend booking because the extended period is overlapping with the following bookings:",
-          additionalData: {
-            clashingBookings: [...clashingBookings],
-          },
-          shouldBeCaptured: false,
-        });
-      }
+            "Failed to reschedule the booking jobs after an end-date change.",
+          additionalData: { bookingId: booking.id, newEndDate },
+          label,
+        })
+      );
+    }
 
-      /**
-       * The days being added may overlap model reservations that other
-       * bookings hold, which the clash check above cannot see: a
-       * `BookingModelRequest` names no asset. Every INDIVIDUAL unit the
-       * booking holds by name is measured again against the pool for the new
-       * dates, kit-driven rows included — the extension takes the unit off
-       * that pool for the added days however it got onto the booking.
-       */
-      await assertModelUnitsNotReservedElsewhere({
-        assets: booking.bookingAssets
-          .filter((ba) => ba.asset.type === AssetType.INDIVIDUAL)
-          .map((ba) => ba.asset),
-        bookingId: booking.id,
-        bookingStatus: booking.status,
-        windowChanged: true,
-        organizationId,
-        from: booking.from,
-        to: newEndDate,
-        tx,
-      });
-
-      return tx.booking.update({
-        // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: booking id already org-checked via findUniqueOrThrow({where:{id,organizationId}}) at L2853; this is the write on that same proven id
-        where: { id: booking.id },
-        data: {
-          /**
-           * If booking is currently OVERDUE we have to make it ONGOING
-           */
-          status:
-            booking.status === BookingStatus.OVERDUE
-              ? BookingStatus.ONGOING
-              : undefined,
-          /**
-           * Only the LIVE end date moves. `originalTo` holds the end date the
-           * booking was planned for, and extension is allowed only once the
-           * booking has started (ONGOING/OVERDUE), so the plan is already
-           * fixed: moving it here would erase the deadline the custodian
-           * actually agreed to, and with it every late return from Booking
-           * Compliance.
-           */
-          to: newEndDate,
-        },
-        include: BOOKING_INCLUDE_FOR_EMAIL,
-      });
-    });
-
-    // Add activity log for booking extension
     const user = await getUserByID(userId, {
       select: {
         id: true,
@@ -12863,9 +15029,9 @@ export async function extendBooking({
     await createSystemBookingNote({
       bookingId: updatedBooking.id,
       organizationId,
-      content: `${wrapUserLinkForNote(
-        user
-      )} extended the booking from **${wrapDateForNote(
+      content: `${wrapUserLinkForNote(user)} ${
+        copy.verb
+      } the booking from **${wrapDateForNote(
         booking.to
       )}** to **${wrapDateForNote(newEndDate)}**.`,
     });
@@ -12919,7 +15085,7 @@ export async function extendBooking({
     // Resolve notification recipients and send personalized emails
     const recipients = await getBookingNotificationRecipients({
       booking: updatedBooking,
-      eventType: "EXTEND",
+      eventType: copy.eventType,
       organizationId: updatedBooking.organizationId,
       editorUserId: userId,
     });
@@ -12931,16 +15097,17 @@ export async function extendBooking({
 
       const actor = await resolveBookingEmailActor({
         userId,
-        label: "Extended by",
+        label: copy.actorLabel,
       });
 
       await sendBookingEmailToAllRecipients({
+        eventType: copy.eventType,
         recipients,
         booking: updatedBooking,
-        subject: `Booking extended (${updatedBooking.name}) - shelf.nu`,
         buildText: (textArgs) =>
           extendBookingEmailContent({
             ...textArgs,
+            verb: copy.verb,
             bookingName: updatedBooking.name,
             assetsCount: updatedBooking._count.bookingAssets,
             custodian,
@@ -12951,57 +15118,16 @@ export async function extendBooking({
             customEmailFooter: updatedBooking.organization.customEmailFooter,
           }),
         buildHeading: (prefs) =>
-          `Booking extended from ${formatDate(booking.to, prefs, {
+          `Booking ${copy.verb} from ${formatDate(booking.to, prefs, {
             includeTime: true,
           })} to ${formatDate(newEndDate, prefs, { includeTime: true })}`,
         hints,
         actor,
+        actorUserId: userId,
       });
     }
 
-    /**
-     * In case of ONGOING, a checkin reminder should have be scheduled. So we have to reschedule it.
-     * And in case of OVERDUE all the jobs are completed, so we have to reschedule the checkin reminder.
-     */
-    await cancelScheduler(booking);
-
-    const { hours } = calcTimeDifference(newEndDate, new Date());
-
-    /**
-     * If there is less than 1 hours left for checkin, then we immediately send the checkin
-     * reminder and we schedule the overdue handler.
-     */
-    if (hours < 1) {
-      await sendCheckinReminder(
-        updatedBooking,
-        updatedBooking._count.bookingAssets,
-        hints,
-        updatedBooking.organizationId
-      );
-
-      await scheduleNextBookingJob({
-        data: {
-          id: updatedBooking.id,
-          hints,
-          eventType: BOOKING_SCHEDULER_EVENTS_ENUM.overdueHandler,
-        },
-        when: newEndDate,
-      });
-    } else {
-      const when = newEndDate;
-      when.setHours(newEndDate.getHours() - 1);
-
-      await scheduleNextBookingJob({
-        data: {
-          id: updatedBooking.id,
-          hints,
-          eventType: BOOKING_SCHEDULER_EVENTS_ENUM.checkinReminder,
-        },
-        when,
-      });
-    }
-
-    return updatedBooking;
+    return { ...updatedBooking, jobsRescheduled };
   } catch (cause) {
     const isShelfError = isLikeShelfError(cause);
     throw new ShelfError({
@@ -13010,7 +15136,7 @@ export async function extendBooking({
       title: "Error",
       message: isShelfError
         ? cause.message
-        : "Something went wrong while extending the booking.",
+        : "Something went wrong while changing the booking end date.",
       additionalData: isShelfError ? cause.additionalData : undefined,
       shouldBeCaptured: isShelfError ? cause.shouldBeCaptured : true,
     });
@@ -13186,27 +15312,6 @@ export function custodianScopeClause(scope: {
 }
 
 /**
- * DRAFT-visibility rule shared by every booking-list query: bookings that are
- * not DRAFT are visible to everyone in the org, while DRAFT bookings are only
- * visible to their creator. Extracted so heavy ({@link getBookings}) and slim
- * ({@link getMinimalBookings}) list queries cannot drift apart on this
- * permission-sensitive predicate.
- *
- * @param userId - The viewer, matched against `Booking.creatorId` for drafts.
- * @returns A `Prisma.BookingWhereInput` OR-clause to push into `where.AND`.
- */
-export function bookingDraftVisibilityClause(
-  userId: Booking["creatorId"]
-): Prisma.BookingWhereInput {
-  return {
-    OR: [
-      { status: { not: "DRAFT" } },
-      { AND: [{ status: "DRAFT" }, { creatorId: userId }] },
-    ],
-  };
-}
-
-/**
  * Slim booking list for pickers that render only a name + date range and
  * filter client-side (e.g. the bulk "add to existing booking" dialog). Unlike
  * {@link getBookings} it selects a handful of scalar columns instead of the
@@ -13310,6 +15415,22 @@ export type BookingsWhereParams = {
   organizationId: Organization["id"];
   search?: string | null;
   statuses?: Booking["status"][] | null;
+  /**
+   * Only reservations whose end date has passed with no check-out: the list's
+   * "Expired" option (`EXPIRED_BOOKINGS_FILTER`). Set with `statuses` =
+   * `[RESERVED]`; see `getBookingsListWhereParams`.
+   */
+  expiredOnly?: boolean;
+  /**
+   * Only reservation requests still waiting for a decision: the list's
+   * "Pending approval" option (`PENDING_APPROVAL_BOOKINGS_FILTER`). RESERVED,
+   * never approved, in a workspace whose settings require approval. Pending is
+   * derived, not a status (see `isBookingPendingApproval`), so it is resolved
+   * here in SQL like `expiredOnly`, never by hiding rows later. With the
+   * workspace toggle off nothing is pending, so the list is empty. Set with
+   * `statuses` = `[RESERVED]`; see `getBookingsListWhereParams`.
+   */
+  pendingApprovalOnly?: boolean;
   /** Bookings holding any of these assets. Set this or `kitId`, not both. */
   assetIds?: Asset["id"][] | null;
   /**
@@ -13394,6 +15515,8 @@ export function buildBookingsWhere(
     userId,
     search,
     statuses,
+    expiredOnly,
+    pendingApprovalOnly,
     custodianScope,
     custodianTeamMemberIds,
     writableBy,
@@ -13543,6 +15666,27 @@ export function buildBookingsWhere(
     };
   }
 
+  // "Expired": the reservation's whole window is behind us. The stored status
+  // is still RESERVED (nothing in the lifecycle moves it), so the date is the
+  // whole filter. Mirrors `isReservationExpired`.
+  if (expiredOnly) {
+    where.status = BookingStatus.RESERVED;
+    where.to = { lt: new Date() };
+  }
+
+  if (pendingApprovalOnly) {
+    // The same derivation as `isBookingPendingApproval`, expressed in SQL:
+    // the workspace toggle is read in the query itself, so switching it off
+    // empties this list the moment the derivation stops applying. A request
+    // whose end date passed stays in this list, drawn Expired, so a decision
+    // is still visible; only the sidebar count leaves it out.
+    where.status = BookingStatus.RESERVED;
+    where.approvedAt = null;
+    where.organization = {
+      bookingSettings: BOOKING_APPROVAL_ENABLED_WHERE,
+    };
+  }
+
   if (assetIds?.length) {
     where.bookingAssets = {
       some: {
@@ -13640,6 +15784,14 @@ export function getBookingsListWhereParams({
 }): BookingsWhereParams {
   const { search, status, teamMemberIds, tags } = getParamsValues(searchParams);
 
+  // "Expired" is RESERVED narrowed by date and "Pending approval" is RESERVED
+  // narrowed by approval; see `bookingStatusFilterWhereParams`.
+  const {
+    statuses: pickedStatuses,
+    expiredOnly,
+    pendingApprovalOnly,
+  } = bookingStatusFilterWhereParams(status);
+
   const filters = {
     organizationId,
     userId,
@@ -13647,22 +15799,24 @@ export function getBookingsListWhereParams({
     custodianScope,
     custodianTeamMemberIds: teamMemberIds,
     tags,
+    expiredOnly,
+    pendingApprovalOnly,
   };
 
   switch (list.kind) {
     case "index":
       // No status picked: buildBookingsWhere's default applies.
-      return { ...filters, statuses: status ? [status] : null };
+      return { ...filters, statuses: pickedStatuses ?? null };
     case "kit":
       return {
         ...filters,
-        statuses: status ? [status] : BOOKINGS_TAB_DEFAULT_STATUSES,
+        statuses: pickedStatuses ?? BOOKINGS_TAB_DEFAULT_STATUSES,
         kitId: list.kitId,
       };
     case "asset":
       return {
         ...filters,
-        statuses: status ? [status] : BOOKINGS_TAB_DEFAULT_STATUSES,
+        statuses: pickedStatuses ?? BOOKINGS_TAB_DEFAULT_STATUSES,
         assetIds: [list.assetId],
       };
   }
@@ -13727,6 +15881,14 @@ export async function getBookings(
     takeCap,
   } = params;
 
+  // The sort column and direction come from the URL (see resolveListSort).
+  const sort = resolveListSort({
+    orderBy,
+    orderDirection,
+    allowed: BOOKING_LIST_SORT_FIELDS,
+    fallback: "from",
+  });
+
   try {
     const skip = page > 1 ? (page - 1) * perPage : 0;
     const take = perPage >= 1 && perPage <= 100 ? perPage : 20; // min 1 and max 25 per page
@@ -13774,10 +15936,7 @@ export async function getBookings(
         // pages. Skipped when the caller already sorts by id (duplicate
         // ORDER BY key). Mirrors the tiebreaker the advanced asset index
         // uses (see parseSortingOptions in asset/query.server.ts).
-        orderBy: [
-          { [orderBy]: orderDirection },
-          ...(orderBy !== "id" ? [{ id: "asc" as const }] : []),
-        ],
+        orderBy: [{ [sort.orderBy]: sort.orderDirection }, { id: "asc" }],
       }),
       // Callers that never read the total (skipCount) avoid the aggregate
       // while the row fetch above still runs; the normal path is unchanged.
@@ -13888,6 +16047,12 @@ export async function removeAssets({
     let sourceBookingName = "";
 
     await db.$transaction(async (tx) => {
+      // Removing items changes the booking: move its version, so an approver
+      // looking at the request from before cannot approve it unseen. First in
+      // the transaction, so the booking row is locked before any slice, the
+      // same order a check-out takes them in.
+      await touchBookingVersion(tx, { bookingId: id, organizationId });
+
       // Read the source booking's status under the SAME tx snapshot used by
       // `bookingAsset.deleteMany` below. Doing it inside the tx removes the
       // observable window where the source booking's pivot rows are gone
@@ -14511,21 +16676,15 @@ export async function assertBookingDeleteConfirmed({
  * @param booking - Org-scoped booking identifier
  * @param hints - Client hints used to format email subject lines and times
  * @param userId - Optional editor user id, used to skip notifying the actor
- * @param options.onlyIfDraft - The caller's policy allows deleting drafts only
- *          (`access.policy.bookings.deleteOnlyDrafts`). The delete then
- *          matches a DRAFT row only, so a booking reserved after the caller's
- *          check is refused instead of deleted.
  * @returns The deleted booking row (with the includes needed for email
  *          rendering and the post-tx caller).
- * @throws {ShelfError} 404 if the booking does not exist; 403 when
- *          `onlyIfDraft` is set and the booking is no longer a draft; otherwise
- *          wraps any underlying Prisma/email failure.
+ * @throws {ShelfError} 404 if the booking does not exist; otherwise wraps any
+ *          underlying Prisma/email failure.
  */
 export async function deleteBooking(
   booking: Pick<Booking, "id" | "organizationId">,
   hints: ClientHint,
-  userId?: string,
-  options: { onlyIfDraft?: boolean } = {}
+  userId?: string
 ) {
   const { id, organizationId } = booking;
   const currentBooking = await db.booking.findUnique({
@@ -14590,41 +16749,18 @@ export async function deleteBooking(
      * atomicity rationale.
      */
     const b = await db.$transaction(async (tx) => {
-      const deleted = await tx.booking
-        .delete({
-          where: {
-            id,
-            organizationId,
-            ...(options.onlyIfDraft ? { status: BookingStatus.DRAFT } : {}),
-          },
-          include: {
-            ...BOOKING_COMMON_INCLUDE,
-            ...BOOKING_INCLUDE_FOR_EMAIL,
-            bookingAssets: {
-              include: {
-                asset: { select: { id: true } },
-              },
+      const deleted = await tx.booking.delete({
+        where: { id, organizationId },
+        include: {
+          ...BOOKING_COMMON_INCLUDE,
+          ...BOOKING_INCLUDE_FOR_EMAIL,
+          bookingAssets: {
+            include: {
+              asset: { select: { id: true } },
             },
           },
-        })
-        .catch((cause: unknown) => {
-          // With `onlyIfDraft`, no matching row means the booking stopped
-          // being a draft after the caller's check.
-          if (options.onlyIfDraft && isNotFoundError(cause)) {
-            // `cause: null`: a not-found cause would set the status to 404.
-            throw new ShelfError({
-              cause: null,
-              label,
-              message:
-                "You are not authorized to delete this booking. Only draft bookings can be deleted.",
-              status: 403,
-              shouldBeCaptured: false,
-              additionalData: { id, organizationId },
-            });
-          }
-          throw cause;
-        });
-
+        },
+      });
       /** Assets that were checked out on an ONGOING/OVERDUE booking need
        * terminal-status reconciliation, NOT a blanket flip to AVAILABLE.
        * The cascade above has already removed this booking's
@@ -14664,9 +16800,9 @@ export async function deleteBooking(
       });
 
       await sendBookingEmailToAllRecipients({
+        eventType: "DELETE",
         recipients,
         booking: b,
-        subject: `🗑️ Booking deleted (${b.name}) - shelf.nu`,
         buildText: (textArgs) =>
           deletedBookingEmailContent({
             ...textArgs,
@@ -14681,6 +16817,7 @@ export async function deleteBooking(
         buildHeading: () => `Your booking has been deleted: "${b.name}"`,
         hints,
         actor,
+        actorUserId: userId,
         templateProps: {
           hideViewButton: true,
         },
@@ -14907,6 +17044,8 @@ export async function getBookingHeaderData({
         to: true,
         custodianUserId: true,
         organizationId: true,
+        // Feeds the derived "Pending approval" badge in the booking header.
+        approvedAt: true,
       },
     });
 
@@ -14980,53 +17119,66 @@ export async function getBookingsForCalendar(params: {
   }
 
   try {
-    const { bookings } = await getBookings({
-      // The bookings index's filters, narrowed to the visible date range.
-      ...getBookingsListWhereParams({
-        list: { kind: "index" },
-        searchParams,
-        organizationId,
-        userId,
-        custodianScope: selfServiceData?.custodianScope ?? null,
+    // The approval switch rides along with the bookings read: a pending
+    // request is drawn apart from a settled one, so the calendar tells staff
+    // where a decision is waiting without opening it.
+    const [{ bookings }, calendarApprovalSettings] = await Promise.all([
+      getBookings({
+        // The bookings index's filters, narrowed to the visible date range.
+        ...getBookingsListWhereParams({
+          list: { kind: "index" },
+          searchParams,
+          organizationId,
+          userId,
+          custodianScope: selfServiceData?.custodianScope ?? null,
+        }),
+        page: 1,
+        bookingFrom: startDate,
+        bookingTo: endDate,
+        // Calendar events carry no asset data (the mapping below projects
+        // booking scalars, two names and the tags), so the per-booking asset
+        // subtree is pure transfer cost here.
+        includeAssets: false,
+        // Only `bookings` is read below; skip the COUNT companion query.
+        skipCount: true,
+        extraInclude: {
+          // Narrow selects: the mapping reads `name` off the team member and
+          // the display-name fields + picture off the two users, so nothing
+          // else of either `User` row is loaded.
+          custodianTeamMember: { select: { id: true, name: true } },
+          custodianUser: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              displayName: true,
+              profilePicture: true,
+            },
+          },
+          creator: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              displayName: true,
+              profilePicture: true,
+            },
+          },
+          tags: TAG_WITH_COLOR_SELECT,
+        },
+        // Every booking in the window, not a page of them. `takeAll` ignores
+        // `perPage`.
+        takeAll: true,
       }),
-      page: 1,
-      bookingFrom: startDate,
-      bookingTo: endDate,
-      // Calendar events carry no asset data — the mapping below projects
-      // booking scalars, two names and the tags — so the per-booking asset
-      // subtree is pure transfer cost here.
-      includeAssets: false,
-      // Only `bookings` is read below; skip the COUNT companion query.
-      skipCount: true,
-      extraInclude: {
-        // Narrow selects: the mapping reads `name` off the team member and
-        // the display-name fields + picture off the two users. `true` pulled
-        // whole `User` rows (every column, per booking, per request).
-        custodianTeamMember: { select: { id: true, name: true } },
-        custodianUser: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            displayName: true,
-            profilePicture: true,
-          },
-        },
-        creator: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            displayName: true,
-            profilePicture: true,
-          },
-        },
-        tags: TAG_WITH_COLOR_SELECT,
-      },
-      // Every booking in the window, not a page of them. `takeAll` ignores
-      // `perPage`, which is why the old `perPage: 1000` was already dead.
-      takeAll: true,
-    });
+      db.bookingSettings.findUnique({
+        where: { organizationId },
+        select: BOOKING_APPROVAL_SWITCHES_SELECT,
+      }),
+    ]);
+
+    const requireBookingApproval = isBookingApprovalEnabled(
+      calendarApprovalSettings
+    );
 
     const events = bookings
       .filter((booking) => booking.from && booking.to)
@@ -15039,6 +17191,11 @@ export async function getBookingsForCalendar(params: {
         if (canSeeAllCustody) {
           title += ` | ${custodianName}`;
         }
+        const isPendingApproval = isBookingPendingApproval({
+          status: booking.status,
+          approvedAt: booking.approvedAt,
+          requireBookingApproval,
+        });
         return {
           title,
           start: (booking.from as Date).toISOString(),
@@ -15047,34 +17204,28 @@ export async function getBookingsForCalendar(params: {
             `bookingId-${booking.id}`,
             ...getStatusClasses(
               booking.status,
-              isOneDayEvent(booking.from as Date, booking.to as Date)
+              isOneDayEvent(booking.from as Date, booking.to as Date),
+              undefined,
+              { pendingApproval: isPendingApproval }
             ),
           ],
           extendedProps: {
             url: `/bookings/${booking.id}`,
             status: booking.status,
+            isPendingApproval,
             id: booking.id,
             name: booking.name,
             description: booking.description,
             start: (booking.from as Date).toISOString(),
             end: (booking.to as Date).toISOString(),
-            custodian: {
-              name: custodianName,
-              // Named field by field rather than spread: the loaded row is a
-              // full `User`, and this payload is serialized to the calendar
-              // client. `displayName` belongs on the list — it outranks the
-              // legal-name halves wherever this custodian is rendered.
-              user: booking.custodianUser
-                ? {
-                    id: booking.custodianUserId,
-                    firstName: booking.custodianUser?.firstName,
-                    lastName: booking.custodianUser?.lastName,
-                    displayName: booking.custodianUser?.displayName,
-                    profilePicture: booking.custodianUser?.profilePicture,
-                  }
-                : undefined,
-            },
+            custodian: buildCalendarCustodian({
+              booking,
+              custodianName,
+              viewerUserId: userId,
+              canSeeAllCustody,
+            }),
             creator: {
+              id: null,
               name: booking.creator
                 ? resolveUserDisplayName(booking.creator)
                 : "Unknown",
@@ -15919,7 +18070,7 @@ async function getBookingsListWhere({
  * @param params.action - Verb for the refusal message ("delete", "archive", ...)
  * @throws {ShelfError} 403 when the list holds bookings outside the caller's ownership scope
  */
-async function assertSelectAllWithinOwnership({
+export async function assertSelectAllWithinOwnership({
   bookingIds,
   matchedCount,
   organizationId,
@@ -15976,10 +18127,8 @@ async function assertSelectAllWithinOwnership({
  *
  * The selection is the explicit ids, or with select-all every booking the
  * list shows for its filters, and in both cases only the bookings the caller
- * may act on (see {@link getBulkBookingsWhereInput}). Roles whose
- * policy limits delete to drafts are refused the whole
- * request when the selection contains any non-draft booking, the same rule
- * `assertCanDeleteBooking` applies to a single delete.
+ * may act on (see {@link getBulkBookingsWhereInput}). The route has already
+ * checked `booking:delete`, which only roles that may delete any status hold.
  *
  * @param params.bookingIds - Selected booking ids, or the select-all key
  * @param params.organizationId - The caller's workspace
@@ -16088,24 +18237,6 @@ export async function bulkDeleteBookings({
       label,
     });
 
-    // Roles whose policy limits delete to drafts may not delete a selection
-    // that contains anything else. The whole request is refused rather than
-    // silently deleting part of it.
-    if (
-      access.policy.bookings.deleteOnlyDrafts &&
-      bookings.some((booking) => booking.status !== BookingStatus.DRAFT)
-    ) {
-      throw new ShelfError({
-        cause: null,
-        label,
-        message:
-          "You are not authorized to delete these bookings. Only draft bookings can be deleted.",
-        status: 403,
-        shouldBeCaptured: false,
-        additionalData: { bookingIds, organizationId },
-      });
-    }
-
     /** If some booking was OVERDUE or ONGOING, we have to make their assets and kits available */
     const overdueOrOngoingBookings = bookings.filter(
       (booking) => booking.status === "OVERDUE" || booking.status === "ONGOING"
@@ -16117,36 +18248,13 @@ export async function bulkDeleteBookings({
     );
 
     await db.$transaction(async (tx) => {
-      /**
-       * Deleting all selected bookings. For a drafts-only role the write
-       * re-checks the status itself: a booking reserved after the read above
-       * matches nothing, and a short count refuses the whole request so the
-       * transaction rolls back before any note, reconciliation or email.
-       */
-      const { count } = await tx.booking.deleteMany({
+      /** Deleting all selected bookings */
+      await tx.booking.deleteMany({
         where: {
           id: { in: bookings.map((booking) => booking.id) },
           organizationId,
-          ...(access.policy.bookings.deleteOnlyDrafts
-            ? { status: BookingStatus.DRAFT }
-            : {}),
         },
       });
-
-      if (
-        access.policy.bookings.deleteOnlyDrafts &&
-        count !== bookings.length
-      ) {
-        throw new ShelfError({
-          cause: null,
-          label,
-          message:
-            "You are not authorized to delete these bookings. Only draft bookings can be deleted.",
-          status: 403,
-          shouldBeCaptured: false,
-          additionalData: { bookingIds, organizationId },
-        });
-      }
 
       /** Making assets and kits available */
       if (overdueOrOngoingBookings.length > 0) {
@@ -16195,9 +18303,9 @@ export async function bulkDeleteBookings({
           booking.bookingAssets.map((ba) => ({
             userId,
             assetId: ba.asset.id,
-            content: `**${stripMarkdocDelimiters(
+            content: `${wrapNameForNote(
               resolveUserDisplayName(user)
-            )}** deleted booking **${stripMarkdocDelimiters(booking.name)}**.`,
+            )} deleted booking ${wrapNameForNote(booking.name)}.`,
             type: "UPDATE" as const,
           }))
         )
@@ -16234,9 +18342,9 @@ export async function bulkDeleteBookings({
           "";
 
         await sendBookingEmailToAllRecipients({
+          eventType: "DELETE",
           recipients,
           booking: b,
-          subject: `🗑️ Booking deleted (${b.name}) - shelf.nu`,
           buildText: (textArgs) =>
             deletedBookingEmailContent({
               ...textArgs,
@@ -16250,6 +18358,7 @@ export async function bulkDeleteBookings({
           buildHeading: () => `Your booking has been deleted: "${b.name}"`,
           hints,
           actor,
+          actorUserId: userId,
           templateProps: {
             hideViewButton: true,
           },
@@ -16317,6 +18426,7 @@ export async function bulkArchiveBookings({
       select: {
         id: true,
         status: true,
+        approvedAt: true,
         to: true,
         custodianUserId: true,
         activeSchedulerReference: true,
@@ -16481,6 +18591,12 @@ export async function bulkArchiveBookings({
      * the status change. It only held the interactive-tx connection open across
      * N sequential note writes, which on large selections blew past Prisma's
      * 5s default and aborted the commit with P2028 (Sentry SHELF-WEBAPP-1KQ). */
+    // An expired request archived before approval reads "Pending approval ->
+    // Archived", decided from the snapshot read before the archive.
+    const pendingIds = await pendingApprovalBookingIds({
+      organizationId,
+      bookings: archivedBookings,
+    });
     for (const booking of archivedBookings) {
       await createStatusTransitionNote({
         bookingId: booking.id,
@@ -16489,6 +18605,7 @@ export async function bulkArchiveBookings({
         toStatus: BookingStatus.ARCHIVED,
         userId,
         custodianUserId: booking.custodianUserId || undefined,
+        fromPendingApproval: pendingIds.has(booking.id),
       });
     }
 
@@ -16585,6 +18702,14 @@ export async function bulkCancelBookings({
       access,
       action: "cancel",
     });
+
+    // Requests cancelled before approval read "Pending approval -> Cancelled"
+    // in their notes, decided from the snapshot read above.
+    const pendingIds = await pendingApprovalBookingIds({
+      organizationId,
+      bookings,
+    });
+
     await assertSelectAllWithinOwnership({
       bookingIds,
       matchedCount: bookings.length,
@@ -16704,6 +18829,7 @@ export async function bulkCancelBookings({
           toStatus: BookingStatus.CANCELLED,
           userId,
           custodianUserId: booking.custodianUserId || undefined,
+          fromPendingApproval: pendingIds.has(booking.id),
         });
       }
 
@@ -16756,9 +18882,9 @@ export async function bulkCancelBookings({
           "";
 
         await sendBookingEmailToAllRecipients({
+          eventType: "CANCEL",
           recipients,
           booking: b,
-          subject: `❌ Booking cancelled (${b.name}) - shelf.nu`,
           buildText: (textArgs) =>
             cancelledBookingEmailContent({
               ...textArgs,
@@ -16773,6 +18899,7 @@ export async function bulkCancelBookings({
           buildHeading: () => `Your booking has been cancelled: "${b.name}"`,
           hints,
           actor,
+          actorUserId: userId,
         });
       }
     }
@@ -16943,7 +19070,11 @@ async function createNotesForScannedAssetsAndKits({
   const standaloneAssetIdsSet = new Set(standaloneAssetIds);
   const kitAssetIds = assetIds.filter((id) => !standaloneAssetIdsSet.has(id));
 
-  // Create notes for standalone assets — one per asset so qty-tracked
+  // One note per asset, collected here and written in a single insert below:
+  // the wording differs per asset, the round trips must not.
+  const assetNotes: Array<{ assetId: string; content: string }> = [];
+
+  // Notes for standalone assets: one per asset so qty-tracked
   // can carry its own unit count ("added 50 units of {asset} to
   // {booking}"). INDIVIDUAL renders the bare asset link, so the legacy
   // "added asset to {booking}" wording is preserved byte-for-byte.
@@ -16966,17 +19097,11 @@ async function createNotesForScannedAssetsAndKits({
           : `${wrapUserLinkForNote(
               userForNotes
             )} added asset to ${bookingLink}.`;
-      await createNotes({
-        content,
-        type: "UPDATE",
-        userId,
-        assetIds: [assetId],
-        organizationId,
-      });
+      assetNotes.push({ assetId, content });
     }
   }
 
-  // Create notes for assets added via kits (grouped by kit; one note per
+  // Notes for assets added via kits (grouped by kit; one note per
   // asset so qty-tracked rows can prefix their unit count).
   if (kitAssetIds.length > 0) {
     // Group asset IDs by kit name
@@ -17011,17 +19136,18 @@ async function createNotesForScannedAssetsAndKits({
               : `${wrapUserLinkForNote(
                   userForNotes
                 )} added asset via ${kitLink} to ${bookingLink}.`;
-          await createNotes({
-            content,
-            type: "UPDATE",
-            userId,
-            assetIds: [assetId],
-            organizationId,
-          });
+          assetNotes.push({ assetId, content });
         }
       }
     }
   }
+
+  await createNotesPerAsset({
+    notes: assetNotes,
+    type: "UPDATE",
+    userId,
+    organizationId,
+  });
 }
 
 /**
@@ -17054,13 +19180,18 @@ async function createNotesForScannedAssetsAndKits({
  * @param args.kitIds - Optional kit IDs. Retained on the contract for callers; no longer read here (assets are added AVAILABLE — progressive checkout — so there is no kit status to sync at add time).
  * @param args.bookingId - Booking being modified
  * @param args.organizationId - Organization scope for the booking + assets
- * @param args.userId - User performing the scan (attributed on materialized logs)
+ * @param args.userId - User performing the scan (attributed on materialized logs and the refusal's date format)
+ * @param args.hints - Acting user's locale and time zone, for the day a pool refusal names
+ * @param args.revealOtherBookings - Whether a pool refusal may name other members' bookings
  * @returns The updated booking's `{ id, name, status }`, `addedAssetIds` (assets
  *   that gained a new `BookingAsset` row on this call) and `claimedAssetIds`
  *   (assets whose pre-existing row answered a reservation without a new row).
  *   A scan that touched nothing new returns both arrays empty.
  *   `archivedKitMembersLeftOut` counts the archived members of scanned kits
  *   that were left out, for the caller's success message.
+ *   `approvalCleared` is true when a scanned extra (a row that answers no
+ *   model reservation) cleared an approved request's approval under the
+ *   request-growth rule; a check-out caller refuses on it.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function addScannedAssetsToBookingWithinTx(
@@ -17073,6 +19204,8 @@ async function addScannedAssetsToBookingWithinTx(
     quantities = {},
     kitSlices = [],
     callerAccess,
+    hints,
+    revealOtherBookings = false,
   }: {
     /** Directly-scanned (standalone) asset IDs — written with `assetKitId = null`. */
     assetIds: Asset["id"][];
@@ -17110,6 +19243,13 @@ async function addScannedAssetsToBookingWithinTx(
      * fulfil-and-checkout flow omits it: it runs the check-out rule instead.
      */
     callerAccess?: RoleAccess;
+    /** Acting user's locale and time zone, for the day a pool refusal names. */
+    hints?: ClientHint;
+    /**
+     * The acting user's `access.bookings.seeAll`. A model-pool refusal names
+     * other members' bookings only when it is true.
+     */
+    revealOtherBookings?: boolean;
   }
 ) {
   // The deduped union of standalone + kit-slice asset ids. Model-request
@@ -17521,12 +19661,15 @@ async function addScannedAssetsToBookingWithinTx(
       preExistingStandaloneRows.map((row) => [row.assetId, row.quantity])
     );
 
-    // Sorted so two transactions touching the same assets acquire them in
-    // one global order and cannot deadlock by taking them in opposite ones.
-    // Mirrors `updateBookingAssets` and the checkout guard.
-    for (const assetId of [...qtScannedAssetIds].sort()) {
-      await lockAssetForQuantityUpdate(tx, assetId, organizationId);
-    }
+    // One statement locks them in sorted id order, so two transactions
+    // touching the same assets acquire them in one global order and cannot
+    // deadlock by taking them in opposite ones. Mirrors `updateBookingAssets`
+    // and the checkout guard.
+    await lockEveryAssetForQuantityUpdate(
+      tx,
+      qtScannedAssetIds,
+      organizationId
+    );
 
     await assertAssetQuantitiesAvailable(
       qtScannedAssetIds.map((assetId) => {
@@ -17661,6 +19804,9 @@ async function addScannedAssetsToBookingWithinTx(
     from: bookingWindow?.from,
     to: bookingWindow?.to,
     tx,
+    hints,
+    userId,
+    revealOtherBookings,
   });
 
   const modelRequestIdByAssetId = await fulfilModelRequestsForAssets({
@@ -17765,67 +19911,76 @@ async function addScannedAssetsToBookingWithinTx(
     return requestId;
   }
 
+  // One row per standalone scan + one row per kit slice. An asset scanned
+  // via TWO kits yields TWO kit-driven rows with distinct `assetKitId`; the
+  // standalone bucket stays independent of an asset's incidental kit
+  // memberships.
+  const rowsToCreate = [
+    // Standalone scans: `assetKitId = null`. Quantity precedence:
+    // explicit per-row qty input → 1 (schema default).
+    //
+    // `newStandaloneScans`, not the raw scan: a scanned asset the
+    // booking already holds loose keeps the row it has. Every caller
+    // sends what the operator scanned, which legitimately includes
+    // units already on the booking, and a second standalone row for one
+    // of them collides with `BookingAsset_manual_unique`.
+    ...newStandaloneScans.map((meta) => ({
+      assetId: meta.id,
+      quantity: quantities[meta.id] ?? 1,
+      assetKitId: null,
+      // No kit provenance for a standalone scan, kept explicit so the
+      // "assetKitId null ⇔ sourceKitId null" invariant reads locally.
+      sourceKitId: null,
+      bookingModelRequestId: takeModelRequestId(meta.id),
+    })),
+    // Kit-driven slices: `assetKitId` set, plus `sourceKitId`: the
+    // durable owning-kit pointer that survives the membership row's
+    // deletion. Quantity precedence: explicit slice qty → kit's
+    // `AssetKit.quantity` → 1.
+    //
+    // Kit precedence: the org-validated `AssetKit.kitId` ALWAYS wins;
+    // `slice.kitId` is only a fallback. `||` (not `??`) because a
+    // pre-deploy client that never learned to send `kitId` arrives as
+    // the empty string. Writing that would violate the FK, so it
+    // normalizes to NULL. Both falling through is unreachable: a missing
+    // `AssetKit` row means `assetKitId` below fails the FK first.
+    ...newKitSlices.map((slice) => ({
+      assetId: slice.assetId,
+      quantity:
+        slice.quantity ?? assetKitById.get(slice.assetKitId)?.quantity ?? 1,
+      assetKitId: slice.assetKitId,
+      sourceKitId:
+        assetKitById.get(slice.assetKitId)?.kitId || slice.kitId || null,
+      // A kit member discharges a reservation like any other unit of
+      // its model. `takeModelRequestId` has already been offered every
+      // standalone row above, so this only fires for an asset that
+      // arrived solely via a kit.
+      bookingModelRequestId: takeModelRequestId(slice.assetId),
+    })),
+  ];
+
   const booking = await tx.booking.update({
     where: { id: bookingId, organizationId },
-    data: {
-      bookingAssets: {
-        // One row per standalone scan + one row per kit slice. An asset
-        // scanned via TWO kits yields TWO kit-driven rows with distinct
-        // `assetKitId`; the standalone bucket stays independent of an
-        // asset's incidental kit memberships.
-        create: [
-          // Standalone scans: `assetKitId = null`. Quantity precedence:
-          // explicit per-row qty input → 1 (schema default).
-          //
-          // `newStandaloneScans`, not the raw scan: a scanned asset the
-          // booking already holds loose keeps the row it has. Every caller
-          // sends what the operator scanned, which legitimately includes
-          // units already on the booking, and a second standalone row for one
-          // of them collides with `BookingAsset_manual_unique`.
-          ...newStandaloneScans.map((meta) => ({
-            assetId: meta.id,
-            quantity: quantities[meta.id] ?? 1,
-            assetKitId: null,
-            // No kit provenance for a standalone scan — kept explicit so the
-            // "assetKitId null ⇔ sourceKitId null" invariant reads locally.
-            sourceKitId: null,
-            bookingModelRequestId: takeModelRequestId(meta.id),
-          })),
-          // Kit-driven slices: `assetKitId` set, plus `sourceKitId` — the
-          // durable owning-kit pointer that survives the membership row's
-          // deletion. Quantity precedence: explicit slice qty → kit's
-          // `AssetKit.quantity` → 1.
-          //
-          // Kit precedence: the org-validated `AssetKit.kitId` ALWAYS wins;
-          // `slice.kitId` is only a fallback. `||` (not `??`) because a
-          // pre-deploy client that never learned to send `kitId` arrives as
-          // the empty string — writing that would violate the FK, so it
-          // normalizes to NULL. Both falling through is unreachable: a missing
-          // `AssetKit` row means `assetKitId` below fails the FK first.
-          ...newKitSlices.map((slice) => ({
-            assetId: slice.assetId,
-            quantity:
-              slice.quantity ??
-              assetKitById.get(slice.assetKitId)?.quantity ??
-              1,
-            assetKitId: slice.assetKitId,
-            sourceKitId:
-              assetKitById.get(slice.assetKitId)?.kitId || slice.kitId || null,
-            // A kit member discharges a reservation like any other unit of
-            // its model. `takeModelRequestId` has already been offered every
-            // standalone row above, so this only fires for an asset that
-            // arrived solely via a kit.
-            bookingModelRequestId: takeModelRequestId(slice.assetId),
-          })),
-        ],
-      },
-    },
+    data: { bookingAssets: { create: rowsToCreate } },
     select: {
       id: true,
       name: true,
       status: true,
     },
   });
+
+  // A row that answers no model reservation adds to what the booking asked
+  // for: the request-growth rule decides (an approved request needs approval
+  // again; a booking already out refuses it), for a member whose own
+  // reservations need approval. Assigning units to a reservation is not
+  // growth.
+  const approvalCleared =
+    rowsToCreate.some((row) => row.bookingModelRequestId === null) &&
+    (await applyRequestGrowthRule(tx, {
+      bookingId,
+      organizationId,
+      actorUserId: userId,
+    }));
 
   /**
    * Per-asset event for each newly attached asset. Mirrors the
@@ -17905,7 +20060,13 @@ async function addScannedAssetsToBookingWithinTx(
   // rescan. `claimedAssetIds` travels out for the same reason a caller that
   // wants to report what a scan actually did (as opposed to what it asked
   // for) needs both sets, not just one.
-  return { booking, addedAssetIds, claimedAssetIds, archivedKitMembersLeftOut };
+  return {
+    booking,
+    addedAssetIds,
+    claimedAssetIds,
+    archivedKitMembersLeftOut,
+    approvalCleared,
+  };
 }
 
 /**
@@ -17935,12 +20096,24 @@ export async function addScannedAssetsToBooking({
   kitSlices = [],
   access,
   inSameTransaction,
+  hints,
+  seesAllBookings,
+  atCheckout = false,
 }: {
   assetIds: Asset["id"][];
   kitIds?: string[];
   bookingId: Booking["id"];
   organizationId: Booking["organizationId"];
   userId: string;
+  /** Acting user's locale and time zone, for the day a pool refusal names. */
+  hints?: ClientHint;
+  /**
+   * The caller's `access.bookings.seeAll`. A model-pool refusal names other
+   * members' bookings only when it is true. Defaults to `access`'s answer, so
+   * only a caller passing `access: null` needs to state it; absent both, the
+   * bookings stay unnamed.
+   */
+  seesAllBookings?: boolean;
   /**
    * Further writes that must commit or roll back with the add. Runs inside
    * the add's transaction, after its writes and before its notes, so a
@@ -17949,6 +20122,12 @@ export async function addScannedAssetsToBooking({
   inSameTransaction?: (
     tx: Parameters<Parameters<typeof db.$transaction>[0]>[0]
   ) => Promise<void>;
+  /**
+   * True when the add is the first step of a check-out (fulfil and check
+   * out). A scanned extra that clears an approved request's approval is then
+   * refused and rolled back: at check-out no later approval can follow.
+   */
+  atCheckout?: boolean;
   /**
    * The caller's access. Its add-items rule is enforced inside the write
    * transaction against the locked booking status. `null` only for a flow
@@ -17991,7 +20170,7 @@ export async function addScannedAssetsToBooking({
       addedAssetIds,
       claimedAssetIds,
       archivedKitMembersLeftOut,
-    } = await db.$transaction(async (tx) => {
+    } = await assetBatchTx(async (tx) => {
       const result = await addScannedAssetsToBookingWithinTx(tx, {
         assetIds,
         kitIds,
@@ -18001,7 +20180,26 @@ export async function addScannedAssetsToBooking({
         quantities,
         kitSlices,
         callerAccess: access ?? undefined,
+        hints,
+        revealOtherBookings:
+          seesAllBookings ?? access?.bookings.seeAll ?? false,
       });
+      if (atCheckout) {
+        if (result.approvalCleared) {
+          throw requestGrowthRefusal({
+            bookingId,
+            status: result.booking.status,
+          });
+        }
+        // The first step of a check-out commits on its own: a request that
+        // is pending again since the caller's preflight is refused here,
+        // under the booking lock the add holds, and the add rolls back.
+        await assertRequestApprovedWithinTx(tx, {
+          bookingId,
+          organizationId,
+          actorUserId: userId,
+        });
+      }
       await inSameTransaction?.(tx);
       return result;
     });
@@ -18818,6 +21016,12 @@ export async function computeBookingKitDrift({
  * {@link computeBookingKitDrift} so the user acknowledges the change before
  * confirming.
  *
+ * **Model reservations.** Each of the source's `BookingModelRequest` rows is
+ * copied as the units it still had open (`quantity - fulfilledQuantity`), since
+ * the units already scanned in are named assets on the source and come across
+ * with them. Each is capped at what the new window can give; the models reserved
+ * short are returned as `reducedModelReservations` for the caller to report.
+ *
  * **Booking window.** The new booking's `from`/`to` are taken from the
  * caller-provided dates rather than being derived here, so the duplicate
  * dialog controls the window (timezone normalization happens upstream).
@@ -18832,7 +21036,8 @@ export async function computeBookingKitDrift({
  * @param args.access - The caller's access. The duplicate guard runs on the
  *   same source row the copy is built from, so a custodian reassigned after
  *   any earlier read cannot slip into the copy unchecked.
- * @returns The newly created booking row
+ * @returns The newly created booking row, plus `droppedArchivedCount` and
+ *   `reducedModelReservations` describing what the copy left out
  * @throws {ShelfError} 403 if the caller may not duplicate the source
  *   (`assertCanDuplicateBooking`), or if anything in the transaction fails
  */
@@ -18860,6 +21065,14 @@ export async function duplicateBooking({
       request,
       extraInclude: {
         notificationRecipients: { select: { id: true } },
+        modelRequests: {
+          select: {
+            assetModelId: true,
+            quantity: true,
+            fulfilledQuantity: true,
+            assetModel: { select: { name: true } },
+          },
+        },
       },
     });
 
@@ -19134,11 +21347,60 @@ export async function duplicateBooking({
       };
     });
 
-    // The caller tells the user how many archived assets were left out,
-    // rather than letting them vanish from the copy unannounced.
+    /**
+     * Model reservations carry over as what the source still had open:
+     * units already scanned in are named assets on the source, copied above,
+     * so reserving the full planned amount as well would count them twice.
+     *
+     * Capped at what the new dates can still give rather than refusing the
+     * copy, and written after the booking commits, in batches, because a plan
+     * can name more models than one transaction may carry.
+     */
+    const openRequests = bookingToDuplicate.modelRequests
+      .map((request) => ({
+        assetModelId: request.assetModelId,
+        assetModelName: request.assetModel.name,
+        quantity: request.quantity - request.fulfilledQuantity,
+      }))
+      .filter((request) => request.quantity > 0);
+
+    // The copy has committed by now, so a failure here must not report the
+    // duplicate as failed: a retry would create a second copy. Every open
+    // model is reported as failed to reserve instead, and the error is logged.
+    let reducedModelReservations: ReducedModelReservation[];
+    try {
+      reducedModelReservations = await reserveModelsUpToAvailability({
+        bookingId: newBooking.booking.id,
+        organizationId,
+        userId,
+        requested: openRequests,
+      });
+    } catch (cause) {
+      Logger.error(
+        new ShelfError({
+          cause,
+          label,
+          message:
+            "Failed to copy model reservations onto a duplicated booking.",
+          additionalData: { bookingId: newBooking.booking.id, organizationId },
+        })
+      );
+      reducedModelReservations = openRequests.map((request) => ({
+        assetModelId: request.assetModelId,
+        assetModelName: request.assetModelName,
+        requested: request.quantity,
+        reserved: 0,
+        failed: true as const,
+      }));
+    }
+
+    // The caller tells the user what the copy left out, archived assets and
+    // reservations the new dates could not fill, rather than letting them
+    // vanish from the copy unannounced.
     return {
       ...newBooking.booking,
       droppedArchivedCount: newBooking.droppedArchivedCount,
+      reducedModelReservations,
     };
   } catch (cause) {
     throw new ShelfError({
@@ -19932,6 +22194,7 @@ export async function checkoutRemainingAssets({
       cause: null,
       status: 400,
       label,
+      title: "Nothing left to check out",
       message: "There are no remaining items to check out for this booking.",
       shouldBeCaptured: false,
     });
@@ -19959,6 +22222,18 @@ export async function checkoutRemainingAssets({
   });
 }
 
+/**
+ * Finds the ONGOING or OVERDUE booking that currently holds an asset.
+ *
+ * Selects only the booking's id and name plus the two custody links a caller
+ * needs to decide whether the viewer may see the booking (`canSeeBooking`).
+ * Descriptions, dates and creator ids stay in the database.
+ *
+ * @param args.assetId - The checked-out asset.
+ * @param args.organizationId - The workspace the booking must belong to.
+ * @returns The booking, or `null` when no active booking holds the asset.
+ * @throws {ShelfError} If the query fails.
+ */
 export async function getOngoingBookingForAsset({
   assetId,
   organizationId,
@@ -19973,6 +22248,12 @@ export async function getOngoingBookingForAsset({
         organizationId,
         bookingAssets: { some: { assetId } },
         partialCheckins: { none: { assetIds: { has: assetId } } }, // Exclude bookings where this asset has been partially checked in
+      },
+      select: {
+        id: true,
+        name: true,
+        custodianUserId: true,
+        custodianTeamMember: { select: { userId: true } },
       },
     });
 
@@ -20041,3 +22322,5 @@ export async function updateBookingNotificationRecipients({
     });
   }
 }
+
+export { bookingDraftVisibilityClause };

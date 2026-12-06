@@ -8,13 +8,18 @@
  * @see {@link file://./import-update.server.ts} Orchestration (server)
  */
 import type { CustomField } from "@prisma/client";
+import { parseLinkInput } from "@shelf/links";
 import {
   ASSET_DESCRIPTION_MAX_LENGTH_LABEL,
   isAssetDescriptionTooLong,
 } from "~/utils/asset-description";
 import { countCharacters } from "~/utils/count-characters";
 import { decodeCsvListCell } from "~/utils/csv-cells";
-import { getDefinitionFromCsvHeader } from "~/utils/custom-fields";
+import {
+  getDefinitionFromCsvHeader,
+  isImportableCustomFieldDate,
+  parseYesNo,
+} from "~/utils/custom-fields";
 import { isLikeShelfError, type ShelfError } from "~/utils/error";
 import type {
   AssetChangePreview,
@@ -75,19 +80,6 @@ export function normalizeExportedCurrencyValue(value: string): string {
   }
 
   return v;
-}
-
-/**
- * Normalizes a Yes/No string to a boolean. Case-insensitive, trims whitespace.
- *
- * @param value - Raw string from CSV cell
- * @returns `true` for "yes", `false` for "no", `undefined` for anything else
- */
-export function parseYesNo(value: string): boolean | undefined {
-  const lower = value.trim().toLowerCase();
-  if (lower === "yes") return true;
-  if (lower === "no") return false;
-  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -167,7 +159,7 @@ export function isBackupExportHeaderRow(headers: string[]): boolean {
  */
 export function analyzeUpdateHeaders(
   headers: string[],
-  orgCustomFields: Pick<CustomField, "id" | "name" | "type">[]
+  orgCustomFields: Pick<CustomField, "id" | "name" | "type" | "format">[]
 ): HeaderAnalysis {
   const updatableColumns: ParsedColumn[] = [];
   const ignoredColumns: string[] = [];
@@ -257,8 +249,13 @@ export function analyzeUpdateHeaders(
     // Check if it's a known fixed-field header via the reverse map
     // (case-insensitive — see map construction above).
     const internalField = fieldByLowerHeader.get(lowerHeader);
+    // A workspace custom field outranks the export-only `qrUrl` column with
+    // the same header. The asset export leaves `qrUrl` out in that case, so
+    // the header can only be the custom field.
+    const isCustomFieldNamedQrUrl =
+      internalField === "qrUrl" && cfByName.has(lowerHeader);
 
-    if (internalField) {
+    if (internalField && !isCustomFieldNamedQrUrl) {
       if (UPDATABLE_FIELDS.has(internalField)) {
         updatableColumns.push({
           csvHeader: header,
@@ -308,6 +305,7 @@ export function analyzeUpdateHeaders(
           cfDef: {
             name: cf.name,
             type: cf.type,
+            format: cf.format,
             helpText: "",
             required: false,
             active: true,
@@ -715,7 +713,7 @@ export function compareCoreField(
 /**
  * Compares a custom field value between the CSV cell and the existing asset.
  *
- * @param cfDef - Custom field definition (name, type)
+ * @param cfDef - Custom field definition (name, type, format)
  * @param csvValue - Trimmed value from the CSV cell
  * @param asset - Existing asset loaded from the database
  * @param displayName - Human-readable column name for the change record
@@ -742,11 +740,20 @@ export function compareCustomField(
   switch (cfDef.type) {
     case "TEXT":
     case "OPTION": {
-      if (csvValue !== currentStr) {
+      // Same rule as every other write: a Link field takes web links only and
+      // stores them as `parseLinkInput` writes them, so the cell is compared
+      // in that form (`www.x.com/a.pdf` matches `https://www.x.com/a.pdf`).
+      const link = cfDef.format === "LINK" ? parseLinkInput(csvValue) : null;
+      const newValue = link?.ok ? link.url : csvValue;
+      if (newValue !== currentStr) {
         return {
           field: displayName,
           currentValue: currentStr || "(empty)",
-          newValue: csvValue,
+          newValue,
+          ...(link &&
+            !link.ok && {
+              warning: `"${csvValue}" is not a web link. ${link.message}`,
+            }),
         };
       }
       return null;
@@ -797,18 +804,8 @@ export function compareCustomField(
       // Current raw value is also stored as the date string
       const currentDate = currentStr ? currentStr.substring(0, 10) : "";
       if (csvValue !== currentDate) {
-        // Validate format AND that the date is a real calendar date
-        // (new Date normalizes overflow — e.g. Feb 31 → Mar 3 — so we
-        // must check that the parsed date matches the original input)
-        let isValidDate = false;
-        if (/^\d{4}-\d{2}-\d{2}$/.test(csvValue)) {
-          const [y, m, d] = csvValue.split("-").map(Number);
-          const parsed = new Date(Date.UTC(y, m - 1, d));
-          isValidDate =
-            parsed.getUTCFullYear() === y &&
-            parsed.getUTCMonth() === m - 1 &&
-            parsed.getUTCDate() === d;
-        }
+        // Same rule as the importer: YYYY-MM-DD and a real calendar day.
+        const isValidDate = isImportableCustomFieldDate(csvValue);
         return {
           field: displayName,
           currentValue: currentDate || "(empty)",

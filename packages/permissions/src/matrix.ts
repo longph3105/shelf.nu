@@ -33,11 +33,15 @@ export const Role2PermissionMap: {
     // matches that. Empty = no access.
     [PermissionEntity.reports]: [],
     [PermissionEntity.assetIndexSettings]: [PermissionAction.read],
+    // No `delete`: a Base user's bookings stay in the workspace history for
+    // admins and owners. `archive` (and "Discard draft", which archives a
+    // DRAFT) lets them tidy their own list instead; `bookings.write: "own"`
+    // scopes both to bookings they hold or created.
     [PermissionEntity.booking]: [
       PermissionAction.create,
       PermissionAction.read,
       PermissionAction.update,
-      PermissionAction.delete, // This is for the user to delete their own bookings only when they are draft.
+      PermissionAction.archive,
       PermissionAction.manageAssets,
       PermissionAction.manageKits,
       PermissionAction.export,
@@ -79,6 +83,11 @@ export const Role2PermissionMap: {
     ],
     [PermissionEntity.update]: [PermissionAction.read],
     [PermissionEntity.commandPaletteSearch]: [PermissionAction.read],
+    // Every member may report an issue with an asset they can open. It is
+    // separate from `note: create`, which would open the general comment box.
+    // No `read`: a member who reports does not see reports, their own
+    // included, because the text sits in asset history they cannot open.
+    [PermissionEntity.problemReport]: [PermissionAction.create],
   },
   SELF_SERVICE: {
     [PermissionEntity.asset]: [PermissionAction.read, PermissionAction.custody],
@@ -90,7 +99,8 @@ export const Role2PermissionMap: {
       PermissionAction.update,
       PermissionAction.checkout,
       PermissionAction.checkin,
-      PermissionAction.delete, // This is for the user to delete their own bookings only when they are draft.
+      // No `delete`, as for Base: archive and "Discard draft" tidy the list
+      // without erasing workspace booking history.
       PermissionAction.archive,
       PermissionAction.manageAssets,
       PermissionAction.manageKits,
@@ -135,6 +145,7 @@ export const Role2PermissionMap: {
     ],
     [PermissionEntity.update]: [PermissionAction.read],
     [PermissionEntity.commandPaletteSearch]: [PermissionAction.read],
+    [PermissionEntity.problemReport]: [PermissionAction.create],
   },
   ADMIN: {
     [PermissionEntity.reports]: [
@@ -292,6 +303,11 @@ export const Role2PermissionMap: {
     ],
     [PermissionEntity.update]: [PermissionAction.read],
     [PermissionEntity.commandPaletteSearch]: [PermissionAction.read],
+    [PermissionEntity.problemReport]: [
+      PermissionAction.create,
+      PermissionAction.read,
+      PermissionAction.update,
+    ],
   },
   /**
    * The Manager holds no allow-all shortcut: every grant is listed.
@@ -319,6 +335,10 @@ export const Role2PermissionMap: {
       PermissionAction.cancel,
       PermissionAction.extend,
       PermissionAction.export,
+      // Reservation requests from Base / Self service members wait for a
+      // decision when the workspace requires approval; a Manager runs the
+      // bookings desk, so the decision is theirs as much as an Administrator's.
+      PermissionAction.approve,
     ],
     [PermissionEntity.bookingNote]: [
       PermissionAction.read,
@@ -380,6 +400,14 @@ export const Role2PermissionMap: {
     ],
     [PermissionEntity.update]: [PermissionAction.read],
     [PermissionEntity.commandPaletteSearch]: [PermissionAction.read],
+    // `read` opens the Issues list and the open reports on an
+    // asset; `update` marks a report resolved or reopens it. The people who
+    // are emailed about a report are the ones who track it.
+    [PermissionEntity.problemReport]: [
+      PermissionAction.create,
+      PermissionAction.read,
+      PermissionAction.update,
+    ],
   },
   OWNER: {
     [PermissionEntity.reports]: [
@@ -539,5 +567,10 @@ export const Role2PermissionMap: {
     ],
     [PermissionEntity.update]: [PermissionAction.read],
     [PermissionEntity.commandPaletteSearch]: [PermissionAction.read],
+    [PermissionEntity.problemReport]: [
+      PermissionAction.create,
+      PermissionAction.read,
+      PermissionAction.update,
+    ],
   },
 };

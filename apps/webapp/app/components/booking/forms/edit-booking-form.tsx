@@ -8,22 +8,34 @@ import { useAtom } from "jotai";
 import { DateTime } from "luxon";
 import { useActionData, useLoaderData, useNavigation } from "react-router";
 import { useZorm } from "react-zorm";
+import type { ZodObject, ZodString } from "zod";
 import { updateDynamicTitleAtom } from "~/atoms/dynamic-title-atom";
 import { useBookingSettings } from "~/hooks/use-booking-settings";
 import { useBookingStatusHelpers } from "~/hooks/use-booking-status";
 import { useCanArchiveAssets } from "~/hooks/use-can-archive-assets";
+import { useDiscardRemount } from "~/hooks/use-discard-remount";
 import { useFormatPrefs } from "~/hooks/use-format-prefs";
 import { useOrganizationRoles } from "~/hooks/use-organization-roles";
-import { useReservationIsRequest } from "~/hooks/use-reservation-is-request";
+import { useRerenderAt } from "~/hooks/use-rerender-at";
+import {
+  useReservationIsRequest,
+  useReservationWordedAsRequest,
+} from "~/hooks/use-reservation-is-request";
 import { useRoleAccess } from "~/hooks/use-role-access";
+import { useTrackedFormRef } from "~/hooks/use-unsaved-changes";
 import { useWorkingHours } from "~/hooks/use-working-hours";
+import { isReservationExpired } from "~/modules/booking/helpers";
 import type { UnavailableAssetRow } from "~/modules/booking/unavailable-assets";
 import type {
   BookingPageActionData,
   BookingPageLoaderData,
 } from "~/routes/_layout+/bookings.$bookingId.overview";
 import { getOutstandingModelRequests } from "~/utils/booking-model-requests";
-import { bookingCustodianIsSelf } from "~/utils/bookings";
+import {
+  bookingCustodianIsSelf,
+  isBookingPendingApproval,
+  isBookingApprovalEnabled,
+} from "~/utils/bookings";
 import { DATE_TIME_FORMAT } from "~/utils/constants";
 import { toIsoDateTimeToUserTimezone } from "~/utils/date-fns";
 import { isFormProcessing } from "~/utils/form";
@@ -46,11 +58,19 @@ import { AbsolutePositionedHeaderActions } from "../../layout/header/absolute-po
 import { Button } from "../../shared/button";
 import When from "../../when/when";
 import { ActionsDropdown } from "../actions-dropdown";
+import ApproveBookingDialog from "../approval/approve-booking-dialog";
+import { canActOnBooking } from "../booking-actions";
 import BookingProcessSidebar from "../booking-process-sidebar";
 import CheckinDropdown from "../checkin-dropdown";
 import CheckoutDropdown from "../checkout-dropdown";
 import type { BookingFormSchemaType } from "./forms-schema";
-import { BookingFormSchema } from "./forms-schema";
+import { EXPIRED_CHECKOUT_NEW_TO_FIELD } from "../checkout-dialog";
+import {
+  BookingFormSchema,
+  getReserveStartBlockedReason,
+  getReserveStartBoundary,
+} from "./forms-schema";
+import { UnsavedChangesGuard } from "../../forms/unsaved-changes-bar";
 
 /**
  * How many blocking assets the Reserve tooltip names before it stops.
@@ -147,8 +167,35 @@ type BookingFormData = {
   action?: string;
 };
 
+/**
+ * Booking action intents that persist the form's name, description, tags and
+ * dates. Check-out, check-in and the other overview actions submit this form
+ * too but do not save those fields, so they leave the form dirty.
+ */
+const BOOKING_SAVE_INTENTS = ["save", "reserve"] as const;
+
+/**
+ * Edit form on the booking overview, with the unsaved-changes bar.
+ *
+ * Discard remounts the inner form (see `useDiscardRemount`), which resets
+ * the dates, custodian, tags and editor back to the loaded booking.
+ *
+ * @param props - The booking to edit and an optional form action
+ */
+export function EditBookingForm(props: BookingFormData) {
+  const { key, discard } = useDiscardRemount();
+  return <EditBookingFormInner key={key} {...props} onDiscard={discard} />;
+}
+
 // react-doctor:no-giant-component — deferred for follow-up refactor
-export function EditBookingForm({ booking, action }: BookingFormData) {
+function EditBookingFormInner({
+  booking,
+  action,
+  onDiscard,
+}: BookingFormData & {
+  /** Resets the form to the loaded values (remounts it). */
+  onDiscard: () => void;
+}) {
   const navigation = useNavigation();
   const {
     id,
@@ -180,6 +227,7 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
     booking: loaderBooking,
     lifecycleProgress,
     checkoutSourceQuestions,
+    requestVersion,
   } = useLoaderData<BookingPageLoaderData>();
 
   /**
@@ -198,6 +246,21 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
   // haven't been checked out yet (the Booked bucket). Once everything has been
   // checked out, hide the "Scan to check out" entry point.
   const hasItemsToCheckOut = (lifecycleProgress?.bookedCount ?? 0) > 0;
+
+  /**
+   * Approval: while a reservation request is pending, the checkout controls
+   * are replaced: approvers get an Approve button (approving is the next
+   * logical step, and the server refuses checkout anyway), and Base /
+   * Self-service custodians see only the "Pending approval" badge in the
+   * header. Derived client-side from the same helper the server guard uses.
+   */
+  const bookingSettings = useBookingSettings();
+  const isPendingApprovalRequired = isBookingApprovalEnabled(bookingSettings);
+  const isPendingApproval = isBookingPendingApproval({
+    status,
+    approvedAt: loaderBooking.approvedAt ?? null,
+    requireBookingApproval: isPendingApprovalRequired,
+  });
 
   const isProcessing = isFormProcessing(navigation.state);
   // TIMEZONE FIX: seed the datetime-local inputs with the wall-clock in the
@@ -249,11 +312,29 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
         bookingStatus?.isOverdue ||
         bookingStatus?.isCancelled
     );
-  const bookingSettings = useBookingSettings();
 
   const roles = useOrganizationRoles();
   const roleAccess = useRoleAccess();
   const reservationIsRequest = useReservationIsRequest();
+  const reserveWordedAsRequest = useReservationWordedAsRequest();
+
+  /**
+   * Why the start date blocks Reserve, read from the date the form would
+   * submit, so moving the start later re-enables the button before saving.
+   * The page re-renders at the next boundary, so a page left open disables
+   * Reserve when the start passes rather than on the next click.
+   */
+  const startTiming = {
+    startDate: startDateAsDate,
+    bufferStartTime: bookingSettings.bufferStartTime,
+    bypassTimeLimits: roleAccess.policy.bookings.bypassTimeLimits,
+  };
+  const startBlockedReason = bookingStatus?.isDraft
+    ? getReserveStartBlockedReason(startTiming)
+    : null;
+  useRerenderAt(
+    bookingStatus?.isDraft ? getReserveStartBoundary(startTiming) : null
+  );
 
   const zo = useZorm(
     "NewQuestionWizardScreen",
@@ -273,24 +354,46 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
    * resolved when the user opens check-in/check-out dialogs. Using zo.form
    * (which reads a ref) can return null on the first render cycle. */
   const [formElement, setFormElement] = useState<HTMLFormElement | null>(null);
-  const formRef = useCallback(
+  /** The header Save button; the unsaved-changes bar submits through it. */
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
+  const onFormNode = useCallback(
     (node: HTMLFormElement | null) => {
       zo.ref(node);
       setFormElement(node);
     },
     [zo]
   );
+  /** The same element as a ref, for the unsaved-changes tracking. */
+  const { formRef: formElementRef, setFormRef: formRef } =
+    useTrackedFormRef(onFormNode);
 
   const actionData = useActionData<BookingPageActionData>();
   /** This handles server side errors in case client side validation fails */
   const validationErrors = getValidationErrors<BookingFormSchemaType>(
     actionData?.error
   );
+  /**
+   * The end date picked in the expired-reservation check-out prompt, refused
+   * by the server. The prompt closes on submit, so its error is shown beside
+   * the booking dates and named after the prompt's field, never under the
+   * form's own End Date.
+   */
+  const expiredCheckoutNewToError = getValidationErrors<
+    ZodObject<{ [EXPIRED_CHECKOUT_NEW_TO_FIELD]: ZodString }>
+  >(actionData?.error)?.[EXPIRED_CHECKOUT_NEW_TO_FIELD]?.message;
 
   const canCheckInBooking = userHasPermission({
     roles,
     entity: PermissionEntity.booking,
     action: PermissionAction.checkin,
+  });
+  // Who may approve a pending reservation request. Resolved through the same
+  // shared permissions package the server uses, so the button and the
+  // `approve-booking` intent can never disagree about who gets to decide.
+  const canApproveBooking = userHasPermission({
+    roles,
+    entity: PermissionEntity.booking,
+    action: PermissionAction.approve,
   });
   const canCheckOutBooking = userHasPermission({
     roles,
@@ -342,13 +445,34 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
   /**
    * Whether the user can see the booking actions:
    * - Members who write every booking always see them.
-   * - Everyone else only on a booking they hold.
+   * - Everyone else only on a booking they hold, through either of the
+   *   loader booking's custody links (the same ones the Actions menu reads).
    * This also decides whether the name and description fields are disabled.
    */
-  const canSeeActions =
-    roleAccess.bookings.writeAll ||
-    defaultTeamMember?.userId === userId ||
-    defaultTeamMember?.id === userId;
+  const canSeeActions = canActOnBooking({
+    booking: {
+      custodianUserId: loaderBooking.custodianUserId,
+      custodianTeamMemberUserId:
+        loaderBooking.custodianTeamMember?.userId ?? null,
+    },
+    userId,
+    access: roleAccess,
+  });
+
+  /**
+   * Saving a draft keeps it a draft, so both Save buttons say so: a plain
+   * "Save" reads as done, and the booking is not requested until Reserve.
+   */
+  const saveLabel = bookingStatus?.isDraft ? "Save draft" : "Save";
+
+  /** The header Save button exists only while the booking can be edited. */
+  const isEditable =
+    canSeeActions &&
+    !(
+      bookingStatus?.isCompleted ||
+      bookingStatus?.isCancelled ||
+      bookingStatus?.isArchived
+    );
 
   return (
     <Form
@@ -358,6 +482,20 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
       className="edit-booking-form"
       id="edit-booking-form"
     >
+      {isEditable ? (
+        <UnsavedChangesGuard
+          formRef={formElementRef}
+          actionData={actionData}
+          saveIntents={BOOKING_SAVE_INTENTS}
+          onDiscard={onDiscard}
+          // why: the action routes on `intent`, so the bar submits through
+          // the header Save button to send intent=save
+          getSubmitter={() => saveButtonRef.current}
+          // why: mirrors the header Save, which waits for working hours
+          saveDisabled={isLoadingWorkingHours}
+          saveLabel={saveLabel}
+        />
+      ) : null}
       {/* Render the actions on top only when the form is in edit mode */}
       {canSeeActions ? (
         <AbsolutePositionedHeaderActions>
@@ -391,6 +529,7 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
                   (e.g. Reserve) override this default without any client-side JS.
                 */}
                 <Button
+                  ref={saveButtonRef}
                   type="submit"
                   disabled={disabled || isLoadingWorkingHours}
                   variant="secondary"
@@ -399,7 +538,7 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
                   className="grow"
                   size="sm"
                 >
-                  Save
+                  {saveLabel}
                 </Button>
               </>
             ) : null}
@@ -414,13 +553,13 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
                     !bookingFlags?.hasModelRequests) ||
                   bookingFlags?.hasAlreadyBookedAssets ||
                   bookingFlags?.hasUnavailableAssets ||
-                  archivedAssetsReason
+                  archivedAssetsReason ||
+                  startBlockedReason
                     ? {
                         // Wording lives in @shelf/labels so the tooltip, the
                         // mobile route's 400, the in-transaction guard and the
-                        // companion's inline note can never say four different
-                        // things about the same rule (they did, and this copy
-                        // carried an "unavailble" typo).
+                        // companion's inline note all state each rule the same
+                        // way.
                         reason: archivedAssetsReason ? (
                           archivedAssetsReason
                         ) : bookingFlags?.hasUnavailableAssets ? (
@@ -429,6 +568,8 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
                           />
                         ) : bookingFlags?.hasAlreadyBookedAssets ? (
                           BOOKING_RESERVE_BLOCKED_LABELS.ALREADY_BOOKED
+                        ) : startBlockedReason ? (
+                          startBlockedReason
                         ) : isProcessing ||
                           isLoadingWorkingHours ? undefined : (
                           BOOKING_RESERVE_BLOCKED_LABELS.NOTHING_TO_RESERVE
@@ -442,7 +583,10 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
                 className="grow whitespace-nowrap"
                 size="sm"
               >
-                {reservationIsRequest ? "Request reservation" : "Reserve"}
+                {/* When the workspace requires approval, a Self-service
+                    user's Reserve is a REQUEST too, so the button must say so,
+                    or the pending state that follows reads as a failure. */}
+                {reserveWordedAsRequest ? "Request reservation" : "Reserve"}
               </Button>
             ) : null}
 
@@ -461,12 +605,32 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
               through the dropdown's "Scan to check out", like any other
               booking; unassigned units stay open for "Scan to assign".
             */}
+            {/* An ended request is refused by the server, so it gets no Approve. */}
+            <When
+              truthy={
+                isPendingApproval &&
+                canApproveBooking &&
+                !isReservationExpired(status, loaderBooking.to)
+              }
+            >
+              <ApproveBookingDialog
+                booking={{
+                  name: name ?? "",
+                  status,
+                  requestVersion,
+                }}
+              />
+            </When>
+
             <When
               truthy={
                 (bookingStatus?.isReserved ||
                   ((bookingStatus?.isOngoing || bookingStatus?.isOverdue) &&
                     hasItemsToCheckOut)) &&
-                canCheckOutBooking
+                canCheckOutBooking &&
+                // A pending request is approved first (Approve above), never
+                // checked out: approving and checking out are two steps.
+                !isPendingApproval
               }
             >
               {(() => {
@@ -518,8 +682,23 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
                     portalContainer={formElement || undefined}
                     formId="edit-booking-form"
                     sourceQuestions={checkoutSourceQuestions}
-                    booking={{ id, name: name!, from: startDateAsDate }}
+                    booking={{
+                      id,
+                      name: name!,
+                      from: startDateAsDate,
+                      // For the expired-reservation prompt: a RESERVED
+                      // booking whose end has passed is asked for a new end
+                      // date or an explicit "as overdue". The stored end, not
+                      // the editable field: the server judges expiry on the
+                      // saved row, and an unsaved edit must not flip the
+                      // prompt.
+                      status,
+                      to: loaderBooking.to,
+                    }}
                     disabled={disabled}
+                    // The full check-out from the header is the one path
+                    // that can give an expired reservation a new window.
+                    allowNewEndDate
                     canFullCheckOut={!!bookingStatus?.isReserved}
                     canCheckOutRemaining={
                       !!(
@@ -589,6 +768,7 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
               <div>
                 <NameField
                   key={id}
+                  focusOnMount={false}
                   name={name || undefined}
                   fieldName={zo.fields.name()}
                   disabled={
@@ -625,6 +805,11 @@ export function EditBookingForm({ booking, action }: BookingFormData) {
                   disabled={inputFieldIsDisabled}
                   workingHoursData={workingHoursData}
                 />
+                {expiredCheckoutNewToError ? (
+                  <p role="alert" className="mt-2 text-sm text-error-500">
+                    New end date for the check-out: {expiredCheckoutNewToError}
+                  </p>
+                ) : null}
               </div>
               <div className="mt-[10px]">
                 <CustodianField

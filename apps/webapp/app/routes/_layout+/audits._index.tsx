@@ -7,7 +7,7 @@ import {
   isAuditCompleted,
 } from "@shelf/labels";
 import type { LoaderFunctionArgs, MetaFunction } from "react-router";
-import { data, useLoaderData } from "react-router";
+import { data, Link, useLoaderData } from "react-router";
 import { DescriptionColumn } from "~/components/assets/assets-index/advanced-asset-columns";
 import AuditIndexBulkActionsDropdown from "~/components/audit/audit-index-bulk-actions-dropdown";
 import { AuditStatusBadgeWithOverdue } from "~/components/audit/audit-status-badge-with-overdue";
@@ -17,15 +17,22 @@ import Header from "~/components/layout/header";
 import type { HeaderData } from "~/components/layout/header/types";
 import { List } from "~/components/list";
 import { ListContentWrapper } from "~/components/list/content-wrapper";
+import { CountLink } from "~/components/list/count-link";
 import { Filters } from "~/components/list/filters";
 import type { SortingDirection } from "~/components/list/filters/sort-by";
 import { SortBy } from "~/components/list/filters/sort-by";
+import ItemsWithViewMore from "~/components/list/items-with-view-more";
 import { Button } from "~/components/shared/button";
 import { DateS } from "~/components/shared/date";
 import { EmptyTableValue } from "~/components/shared/empty-table-value";
+import { iconsMap } from "~/components/shared/icons-map";
 import { InfoTooltip } from "~/components/shared/info-tooltip";
 import { UserBadge } from "~/components/shared/user-badge";
 import { Td, Th } from "~/components/table";
+import { db } from "~/database/db.server";
+import { useSearchParams } from "~/hooks/search-params";
+import type { AuditFilterType } from "~/modules/audit/audit-filter-utils";
+import { AUDIT_SORTING_OPTIONS } from "~/modules/audit/constants";
 import type { AUDIT_LIST_INCLUDE } from "~/modules/audit/service.server";
 import { getAuditsForOrganization } from "~/modules/audit/service.server";
 import { appendToMetaTitle } from "~/utils/append-to-meta-title";
@@ -44,12 +51,6 @@ import {
 } from "~/utils/permissions/permission.data";
 import { requirePermission } from "~/utils/roles.server";
 import { resolveUserDisplayName } from "~/utils/user";
-
-const AUDIT_SORTING_OPTIONS = {
-  name: "Name",
-  createdAt: "Creation Date",
-  dueDate: "Due date",
-} as const;
 
 export async function loader({ context, request }: LoaderFunctionArgs) {
   const authSession = context.getSession();
@@ -86,6 +87,24 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
     const orderDirection = (searchParams.get("orderDirection") ??
       "desc") as SortingDirection;
 
+    // Optional asset scope, set by the "View all audits" link on an asset.
+    // An empty value is ignored, and so is an asset that is not in this
+    // workspace (deleted since the link was saved, or never ours): the list
+    // falls back to every audit and no chip shows. The title feeds the chip. Only callers who see every audit may
+    // scope by asset (the same rule as the last audit date column); for
+    // anyone else the parameter is ignored, so it cannot reveal an asset's
+    // name or existence outside their own asset scope.
+    const assetIdParam = access.audits.seeAll
+      ? searchParams.get("assetId")?.trim()
+      : undefined;
+    const assetFilter: { id: string; title: string } | null = assetIdParam
+      ? await db.asset.findFirst({
+          // eslint-disable-next-line local-rules/require-archived-at-check-on-asset-queries -- why: audit history applies to archived assets too
+          where: { id: assetIdParam, organizationId },
+          select: { id: true, title: true },
+        })
+      : null;
+
     const { audits, totalAudits } = await getAuditsForOrganization({
       organizationId,
       userId,
@@ -96,6 +115,10 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
       status,
       orderBy,
       orderDirection,
+      assetId: assetFilter?.id ?? null,
+      // An asset's history includes archived audits; an explicit status
+      // selection keeps its usual meaning.
+      includeArchived: Boolean(assetFilter) && !status,
     });
 
     const totalPages = Math.ceil(totalAudits / perPage);
@@ -119,6 +142,7 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
         totalPages,
         perPage,
         modelName,
+        assetFilter,
         canCreateAudits: roleHasPermission({
           roles,
           entity: PermissionEntity.audit,
@@ -152,7 +176,8 @@ export const meta: MetaFunction<typeof loader> = ({ data }) => [
 export type AuditsIndexLoaderData = typeof loader;
 
 export default function AuditsIndexPage() {
-  const { canCreateAudits, canBulkActAudits } = useLoaderData<typeof loader>();
+  const { canCreateAudits, canBulkActAudits, assetFilter } =
+    useLoaderData<typeof loader>();
   return (
     <>
       <Header>{canCreateAudits && <NewAuditInfoDialog />}</Header>
@@ -171,11 +196,14 @@ export default function AuditsIndexPage() {
               />
             ),
             "right-of-search": (
-              <SortBy
-                sortingOptions={AUDIT_SORTING_OPTIONS}
-                defaultSortingBy="createdAt"
-                defaultSortingDirection="desc"
-              />
+              <>
+                <SortBy
+                  sortingOptions={AUDIT_SORTING_OPTIONS}
+                  defaultSortingBy="createdAt"
+                  defaultSortingDirection="desc"
+                />
+                <AssetFilterChip title={assetFilter?.title ?? null} />
+              </>
             ),
           }}
         />
@@ -189,7 +217,7 @@ export default function AuditsIndexPage() {
               <Th>Status</Th>
               <Th>Description</Th>
               <Th>Created by</Th>
-              <Th>Assignee</Th>
+              <Th>Assignees</Th>
               <Th className="whitespace-nowrap">Due date</Th>
               <Th>Created</Th>
               <Th>Started</Th>
@@ -228,6 +256,42 @@ export default function AuditsIndexPage() {
   );
 }
 
+/**
+ * Removable chip showing the asset the audits list is scoped to. The link
+ * keeps every other search param and drops `assetId` (and `page`, which no
+ * longer applies to the wider list).
+ *
+ * Sits in the filter row beside the sort control. Renders nothing when
+ * `title` is null.
+ *
+ * @param props.title - The filtered asset's title, or null when unscoped
+ */
+function AssetFilterChip({ title }: { title: string | null }) {
+  const [searchParams] = useSearchParams();
+  if (title === null) return null;
+  const next = new URLSearchParams(searchParams);
+  next.delete("assetId");
+  next.delete("page");
+  const query = next.toString();
+
+  return (
+    <div className="flex min-w-0">
+      <span className="inline-flex max-w-full items-center gap-1 rounded-full border border-gray-300 bg-gray-50 py-1.5 pl-3 pr-1.5 text-sm text-gray-700">
+        <span className="truncate">
+          <span className="text-gray-500">Asset:</span> {title}
+        </span>
+        <Link
+          to={query ? `?${query}` : "."}
+          aria-label="Remove asset filter"
+          className="inline-flex size-5 items-center justify-center rounded-full text-gray-500 hover:bg-gray-200 hover:text-gray-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+        >
+          {iconsMap.x}
+        </Link>
+      </span>
+    </div>
+  );
+}
+
 /** Shape of a row in the audits index list (includes relations from AUDIT_LIST_INCLUDE). */
 export type AuditListItem = Prisma.AuditSessionGetPayload<{
   include: typeof AUDIT_LIST_INCLUDE;
@@ -240,16 +304,16 @@ const ListItemContent = ({ item }: { item: AuditListItem }) => {
   const creatorImg =
     createdBy?.profilePicture || "/static/images/default_pfp.jpg";
 
-  // Get the first assignee to display
-  const firstAssignment = item.assignments[0];
-  const assigneeName = firstAssignment?.user
-    ? resolveUserDisplayName(firstAssignment.user) ||
-      firstAssignment.user.email ||
-      "Unknown"
-    : null;
-  const assigneeImg =
-    firstAssignment?.user?.profilePicture || "/static/images/default_pfp.jpg";
-  const hasMultipleAssignees = item.assignments.length > 1;
+  // One badge per assignee. The column shows the first; the rest fold behind
+  // a "+N" chip that opens on hover, click, tap and Enter.
+  const assignees = item.assignments.map((assignment) => ({
+    id: assignment.id,
+    name:
+      resolveUserDisplayName(assignment.user) ||
+      assignment.user?.email ||
+      "Unknown",
+    img: assignment.user?.profilePicture || "/static/images/default_pfp.jpg",
+  }));
 
   return (
     <>
@@ -281,18 +345,22 @@ const ListItemContent = ({ item }: { item: AuditListItem }) => {
       </Td>
 
       <Td>
-        {assigneeName ? (
-          <div className="flex items-center gap-1">
-            <UserBadge name={assigneeName} img={assigneeImg} />
-            {hasMultipleAssignees && (
-              <span className="text-xs text-gray-500">
-                +{item.assignments.length - 1}
-              </span>
-            )}
-          </div>
-        ) : (
-          <EmptyTableValue />
-        )}
+        <ItemsWithViewMore
+          items={assignees}
+          showCount={1}
+          className="justify-start gap-1 text-left"
+          // why: the popover, not the tooltip. A tooltip opens on hover only,
+          // which leaves touch and keyboard users with a count and no names.
+          interactive
+          renderItem={(assignee) => (
+            <UserBadge
+              key={assignee.id}
+              name={assignee.name}
+              img={assignee.img}
+            />
+          )}
+          emptyMessage={<EmptyTableValue />}
+        />
       </Td>
 
       <Td>
@@ -323,10 +391,22 @@ const ListItemContent = ({ item }: { item: AuditListItem }) => {
         )}
       </Td>
 
-      <Td className="text-right">{item.expectedAssetCount}</Td>
+      <Td className="text-right">
+        <AuditCountLink
+          count={item.expectedAssetCount}
+          auditId={item.id}
+          filter="EXPECTED"
+          label={`View the expected assets of ${item.name}`}
+        />
+      </Td>
 
       <Td className="text-right">
-        {item.foundAssetCount ?? <EmptyTableValue />}
+        <AuditCountLink
+          count={item.foundAssetCount}
+          auditId={item.id}
+          filter="FOUND"
+          label={`View the found assets of ${item.name}`}
+        />
       </Td>
 
       {/* why: the header is necessarily state-neutral, but this row is not —
@@ -339,12 +419,58 @@ const ListItemContent = ({ item }: { item: AuditListItem }) => {
           item.missingAssetCount ?? 0
         }`}
       >
-        {item.missingAssetCount ?? <EmptyTableValue />}
+        <AuditCountLink
+          count={item.missingAssetCount}
+          auditId={item.id}
+          filter="MISSING"
+          label={`View the ${auditAssetStatusLabel(
+            "PENDING",
+            isAuditCompleted(item)
+          ).toLowerCase()} assets of ${item.name}`}
+        />
       </Td>
 
       <Td className="text-right">
-        {item.unexpectedAssetCount ?? <EmptyTableValue />}
+        <AuditCountLink
+          count={item.unexpectedAssetCount}
+          auditId={item.id}
+          filter="UNEXPECTED"
+          label={`View the unexpected assets of ${item.name}`}
+        />
       </Td>
     </>
   );
 };
+
+/**
+ * An asset count of one audit, linked to its overview filtered to the same
+ * assets (the overview's `auditStatus` filter). A count the audit has not
+ * recorded yet shows the empty placeholder.
+ */
+function AuditCountLink({
+  count,
+  auditId,
+  filter,
+  label,
+}: {
+  count: number | null;
+  auditId: string;
+  /** The overview filter that lists exactly the counted assets */
+  filter: Exclude<AuditFilterType, "ALL">;
+  /** Accessible name of the link */
+  label: string;
+}) {
+  if (count === null) {
+    return <EmptyTableValue />;
+  }
+
+  return (
+    <CountLink
+      count={count}
+      to={`/audits/${auditId}/overview?${new URLSearchParams({
+        auditStatus: filter,
+      })}`}
+      label={label}
+    />
+  );
+}

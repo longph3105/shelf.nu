@@ -18,6 +18,18 @@ export declare const ASSET_QTY_STATUS_LABELS: {
   readonly PARTIALLY_RESERVED: "Partially reserved";
 };
 
+/**
+ * Labels for the quantity FIGURES on a pool. `FREE_NOW` is the physical count
+ * and is rendered on four surfaces (assets index, asset page, reports PDF,
+ * mobile asset screen), keep them reading from here so they cannot drift.
+ */
+export declare const ASSET_QUANTITY_FIGURE_LABELS: {
+  readonly TOTAL: string;
+  readonly FREE_NOW: string;
+  readonly IN_CUSTODY: string;
+  readonly RESERVED: string;
+};
+
 export declare const ASSET_BOOKING_PSEUDO_STATUS_LABELS: {
   readonly ALREADY_CHECKED_IN: "Already checked in";
   readonly PARTIALLY_CHECKED_IN: "Partially checked in";
@@ -51,6 +63,11 @@ export declare const BOOKING_STATUS_LABELS: {
   readonly COMPLETE: "Complete";
   readonly ARCHIVED: "Archived";
   readonly CANCELLED: "Cancelled";
+};
+
+/** Booking states derived from data rather than a BookingStatus value. */
+export declare const BOOKING_PSEUDO_STATUS_LABELS: {
+  readonly PENDING_APPROVAL: "Pending approval";
 };
 
 /** Audit session lifecycle (AuditStatus in the Prisma schema). */
@@ -155,7 +172,7 @@ export declare function auditAssetStatusLabel(
 ): AuditAssetStatusLabel;
 
 /**
- * Why a booking cannot be reserved yet — the three rules web's Reserve button
+ * Why a booking cannot be reserved yet: the rules web's Reserve button
  * disables on, in one register for every surface that states them (web
  * tooltip, mobile route 400, in-transaction guard, companion client note).
  *
@@ -167,6 +184,7 @@ export declare const BOOKING_RESERVE_BLOCKED_LABELS: {
   readonly NOTHING_TO_RESERVE: "Add assets or reserve at least one model on this booking before you reserve it.";
   readonly UNAVAILABLE_ASSETS: "This booking holds assets marked as unavailable. Remove them, or make them available again, before reserving.";
   readonly ALREADY_BOOKED: "This booking holds assets already booked for that period. Remove them, or change the dates, before reserving.";
+  readonly START_PASSED: "The start time has passed. Move it later to reserve.";
 };
 
 /**
@@ -275,6 +293,24 @@ export declare function archivedAssetsRefusal(options: {
 export declare function archivedAssetsLeftOut(count: number): string;
 
 /**
+ * "Only 6 of 10 × Camera could be reserved for the new dates." for one model;
+ * for several, names the first three with their counts and "and N more".
+ * Entries marked `failed` could not be written at all and get their own
+ * sentence, "Could not reserve 4 × Camera. Try again from the booking."
+ *
+ * @param models - at least one, each reserved below what was asked
+ */
+export declare function modelReservationsReduced(
+  models: {
+    assetModelName: string;
+    requested: number;
+    reserved: number;
+    /** The reservation errored, as opposed to the pool being short. */
+    failed?: boolean;
+  }[]
+): string;
+
+/**
  * The refusal when kits with no active asset (only archived ones, or none) are
  * put into custody or booked.
  *
@@ -338,6 +374,13 @@ export declare const ASSET_TYPE_ADJECTIVES: {
 export declare const CONSUMPTION_TYPE_ADJECTIVES: {
   readonly ONE_WAY: "used up";
   readonly TWO_WAY: "returnable";
+};
+
+export declare const STOCK_STATUS_LABELS: {
+  readonly SHORT: "Short";
+  readonly NONE_FREE: "None free";
+  readonly LOW: "Running low";
+  readonly ENOUGH: "Enough";
 };
 
 /**
@@ -450,3 +493,96 @@ export declare const DELETE_CONSEQUENCE_LABELS: {
   readonly ASSET: string;
   readonly BOOKING: string;
 };
+
+/**
+ * The unit count of one audit row of a quantity-tracked asset ("8 of 14 pcs",
+ * "16 of 14 pcs (+2)",
+ * "Not counted", "0 of 14 pcs", "14 pcs expected"). Null for an individual
+ * asset (no `expectedQuantity`).
+ */
+export function auditCountLabel(
+  row: {
+    status: string;
+    expectedQuantity?: number | null;
+    foundQuantity?: number | null;
+  },
+  unit?: string | null
+): string | null;
+
+/** How an audit photo reached Shelf, as `AuditImage.captureSource` stores it. */
+export type AuditPhotoCaptureSource =
+  | "CAMERA"
+  | "LIBRARY"
+  | "WEB_UPLOAD"
+  | "PHONE";
+
+/** The label for each audit photo capture source. */
+export declare const AUDIT_PHOTO_SOURCE_LABELS: {
+  readonly CAMERA: string;
+  readonly LIBRARY: string;
+  readonly WEB_UPLOAD: string;
+  readonly PHONE: string;
+};
+
+/** A case on an audit photo a reviewer should check. */
+export type AuditPhotoFlag = "OLD_PHOTO" | "NO_DATE";
+
+/** The label for each audit photo flag. */
+export declare const AUDIT_PHOTO_FLAG_LABELS: {
+  readonly OLD_PHOTO: string;
+  readonly NO_DATE: string;
+};
+
+/** How much older than its upload a photo may be before it is flagged. */
+export declare const AUDIT_PHOTO_OLD_AFTER_MS: number;
+
+/** One line explaining the icons and flags, for a printed receipt. */
+export declare const AUDIT_PHOTO_KEY: string;
+
+/** What both apps show for one audit photo. */
+export type AuditPhotoDescription = {
+  source: AuditPhotoCaptureSource | null;
+  sourceLabel: string | null;
+  /** Short date and time (year only when it differs from the upload's) */
+  short: string | null;
+  /** Set only when the photo needs a second look */
+  flag: AuditPhotoFlag | null;
+  flagLabel: string | null;
+  /** The full sentence for the preview */
+  detail: string;
+};
+
+/**
+ * Describes one audit photo: quiet when it is fine (icon and short date and
+ * time), "Old photo" when taken more than a day before it was uploaded, "No
+ * date" when it has no time, and the full sentence for the preview. Photos
+ * from before capture times were read show their upload time with no flag.
+ *
+ * @param photo - the `AuditImage` fields
+ * @param options - the viewer's own formatters
+ */
+export declare function describeAuditPhoto(
+  photo: {
+    captureSource?: AuditPhotoCaptureSource | null;
+    capturedAt?: string | Date | null;
+    createdAt?: string | Date | null;
+  },
+  options: {
+    /** The current time; defaults to now. A photo from another year shows it. */
+    now?: Date;
+    format: {
+      dateTime: (value: string | Date) => string;
+      /** The viewer's formatter with explicit `Intl` field options */
+      custom: (
+        value: string | Date,
+        options: {
+          year?: "numeric";
+          month?: "short";
+          day?: "numeric";
+          hour?: "numeric";
+          minute?: "2-digit";
+        }
+      ) => string;
+    };
+  }
+): AuditPhotoDescription;

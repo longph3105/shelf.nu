@@ -34,6 +34,7 @@ import { SOFT_DELETED_EMAIL_DOMAIN } from "~/emails/email.worker.server";
 import { sendEmail } from "~/emails/mail.server";
 import { captureServerEvent } from "~/integrations/posthog/client.server";
 import { getSupabaseAdmin } from "~/integrations/supabase/client";
+import { removeDepartedMemberFromOpenAudits } from "~/modules/audit/departed-assignees.server";
 import {
   deleteAuthAccount,
   createEmailAuthAccount,
@@ -82,12 +83,12 @@ import { randomUsernameFromEmail } from "~/utils/user";
 import { USER_WITH_SSO_DETAILS_SELECT } from "./fields";
 import { lockMembership } from "./membership-lock.server";
 import type { UpdateUserPayload } from "./types";
-import { defaultFields } from "../asset-index-settings/helpers";
+import { defaultColumnsForWorkspace } from "../asset-index-settings/helpers";
 import { ensureAssetIndexModeForRole } from "../asset-index-settings/service.server";
 import { defaultUserCategories } from "../category/default-categories";
 import {
   caseInsensitiveEmailFilter,
-  normalizeInviteEmail,
+  pickUserForEmail,
 } from "../invite/helpers";
 import { getOrganizationsBySsoDomain } from "../organization/service.server";
 import { USER_CONTACT_SELECT } from "../user-contact/constants";
@@ -224,30 +225,6 @@ export async function findUserById(id: User["id"]) {
       label,
     });
   }
-}
-
-/**
- * Picks the account an email address resolves to among rows that match it
- * without regard to letter case.
- *
- * Stored addresses can carry capitals from before every path lowercased them,
- * so one person can have rows that differ only by case. The row stored in
- * lowercase wins, since that is what every path writes today; otherwise the
- * oldest, so the same address always resolves to the same account.
- *
- * @param users - Matching rows, ordered oldest first
- * @param email - The address being resolved
- * @returns The account to use, or null when there is none
- */
-function pickUserForEmail<T extends { email: string }>(
-  users: T[],
-  email: string
-): T | null {
-  return (
-    users.find((user) => user.email === normalizeInviteEmail(email)) ??
-    users[0] ??
-    null
-  );
 }
 
 /**
@@ -682,69 +659,75 @@ async function reconcileSsoGroupMembership(
   };
 
   try {
-    const outcome = await db.$transaction(async (tx) => {
-      const persisted = await lockMembership(tx, {
-        userId,
-        organizationId: organization.id,
-      });
-
-      if (!persisted) {
-        return { kind: "gone" as const };
-      }
-      if (isWorkspaceOwner(persisted.roles)) {
-        return { kind: "owner" as const, roles: persisted.roles };
-      }
-
-      if (!desiredRole) {
-        // Re-takes the lock this transaction already holds, which is a no-op.
-        // No acting member, so the owner-only revoke rule does not apply.
-        await revokeMembershipInTx(tx, {
+    const outcome = await db.$transaction(
+      async (tx) => {
+        const persisted = await lockMembership(tx, {
           userId,
           organizationId: organization.id,
         });
-        return { kind: "revoked" as const, roles: persisted.roles };
-      }
 
-      const previousRole = resolveRole(persisted.roles);
+        if (!persisted) {
+          return { kind: "gone" as const };
+        }
+        if (isWorkspaceOwner(persisted.roles)) {
+          return { kind: "owner" as const, roles: persisted.roles };
+        }
 
-      // Same order as the manual role change: write the role, then move what
-      // the change moves (decided from the roles read under the lock), then
-      // record it.
-      await changeUserRole({
-        userId,
-        organizationId: organization.id,
-        newRole: desiredRole,
-        actorOwnsWorkspace: null,
-        tx,
-      });
-
-      await transferOnRoleChange({
-        tx,
-        targetUserId: userId,
-        organizationId: organization.id,
-        fromRoles: persisted.roles,
-        toRole: desiredRole,
-        recipientId: organization.userId,
-      });
-
-      // The role write also collapses a mixed membership to one role; only a
-      // change of the effective role is recorded.
-      if (previousRole !== desiredRole) {
-        await tx.roleChangeLog.create({
-          data: {
+        if (!desiredRole) {
+          // Re-takes the lock this transaction already holds, which is a no-op.
+          // No acting member, so the owner-only revoke rule does not apply.
+          await revokeMembershipInTx(tx, {
             userId,
-            // No admin acted: the member's own login applied their IdP groups.
-            changedById: userId,
-            source: "SSO",
             organizationId: organization.id,
-            previousRole,
-            newRole: desiredRole,
-          },
-        });
-      }
+          });
+          return { kind: "revoked" as const, roles: persisted.roles };
+        }
 
-      return { kind: "changed" as const, role: desiredRole };
-    });
+        const previousRole = resolveRole(persisted.roles);
+
+        // Same order as the manual role change: write the role, then move what
+        // the change moves (decided from the roles read under the lock), then
+        // record it.
+        await changeUserRole({
+          userId,
+          organizationId: organization.id,
+          newRole: desiredRole,
+          actorOwnsWorkspace: null,
+          tx,
+        });
+
+        await transferOnRoleChange({
+          tx,
+          targetUserId: userId,
+          organizationId: organization.id,
+          fromRoles: persisted.roles,
+          toRole: desiredRole,
+          recipientId: organization.userId,
+        });
+
+        // The role write also collapses a mixed membership to one role; only a
+        // change of the effective role is recorded.
+        if (previousRole !== desiredRole) {
+          await tx.roleChangeLog.create({
+            data: {
+              userId,
+              // No admin acted: the member's own login applied their IdP groups.
+              changedById: userId,
+              source: "SSO",
+              organizationId: organization.id,
+              previousRole,
+              newRole: desiredRole,
+            },
+          });
+        }
+
+        return { kind: "changed" as const, role: desiredRole };
+      },
+      // The membership lock can wait on audit transactions that share-lock it
+      // while assigning this member (see filterUsersInOrg); same budget as
+      // revokeAccessToOrganization.
+      { timeout: 15_000 }
+    );
 
     switch (outcome.kind) {
       case "gone":
@@ -1137,7 +1120,10 @@ export async function createUser(
                     assetIndexSettings: {
                       create: {
                         mode: AssetIndexMode.ADVANCED,
-                        columns: defaultFields,
+                        // A new workspace has no assets yet, so no quantity-tracked ones.
+                        columns: defaultColumnsForWorkspace({
+                          hasQuantityAssets: false,
+                        }),
                         user: {
                           connect: {
                             id: userId,
@@ -1667,93 +1653,100 @@ export async function softDeleteUser(id: User["id"]) {
       (uo) => !isWorkspaceOwner(uo.roles)
     );
 
-    await db.$transaction(async (tx) => {
-      /** Move entries inside each of organizationsTheUserDoesNotOwn from following models:
-       *   - [x] Asset
-       *   - [x] Category
-       *   - [x] Tag
-       *   - [x] Location
-       *   - [x] CustomField
-       *   - [x] Invite
-       *   - [x] Booking
-       *   - [x] Image
-       *   - [x] Kit
-       * The new owner should be the owner of the organization
-       */
-      // Lock every membership being removed before any write, in
-      // `organizationId` order, so this deletion never holds one workspace's
-      // lock and a user-row write while waiting on another workspace's lock.
-      // Every role-change and removal path takes the membership lock before
-      // its writes (see lockMembership).
-      const membershipsToRemove = [...organizationsTheUserDoesNotOwn].sort(
-        (a, b) => a.organizationId.localeCompare(b.organizationId)
-      );
-      for (const userOrg of membershipsToRemove) {
-        const persisted = await lockMembership(tx, {
-          userId: id,
-          organizationId: userOrg.organizationId,
-        });
-
-        if (persisted && isWorkspaceOwner(persisted.roles)) {
-          // They became the owner after the user was read: stop, as revoking
-          // would, so the whole deletion rolls back with nothing moved.
-          throw new ShelfError({
-            cause: null,
-            message:
-              "This user now owns a workspace. Transfer ownership first, then delete the account.",
-            additionalData: {
-              userId: id,
-              organizationId: userOrg.organizationId,
-            },
-            label,
-            status: 400,
-            shouldBeCaptured: false,
-          });
-        }
-      }
-
-      for (const userOrg of membershipsToRemove) {
-        // Entities move even when the membership is already gone: they still
-        // belong to the user being deleted.
-        const newOwnerId = userOrg.organization?.userId;
-
-        if (newOwnerId) {
-          await transferEntitiesToNewOwner({
-            tx,
-            id,
-            newOwnerId,
+    await db.$transaction(
+      async (tx) => {
+        /** Move entries inside each of organizationsTheUserDoesNotOwn from following models:
+         *   - [x] Asset
+         *   - [x] Category
+         *   - [x] Tag
+         *   - [x] Location
+         *   - [x] CustomField
+         *   - [x] Invite
+         *   - [x] Booking
+         *   - [x] Image
+         *   - [x] Kit
+         * The new owner should be the owner of the organization
+         */
+        // Lock every membership being removed before any write, in
+        // `organizationId` order, so this deletion never holds one workspace's
+        // lock and a user-row write while waiting on another workspace's lock.
+        // Every role-change and removal path takes the membership lock before
+        // its writes (see lockMembership).
+        const membershipsToRemove = [...organizationsTheUserDoesNotOwn].sort(
+          (a, b) => a.organizationId.localeCompare(b.organizationId)
+        );
+        for (const userOrg of membershipsToRemove) {
+          const persisted = await lockMembership(tx, {
+            userId: id,
             organizationId: userOrg.organizationId,
-            reason: "removal",
+          });
+
+          if (persisted && isWorkspaceOwner(persisted.roles)) {
+            // They became the owner after the user was read: stop, as revoking
+            // would, so the whole deletion rolls back with nothing moved.
+            throw new ShelfError({
+              cause: null,
+              message:
+                "This user now owns a workspace. Transfer ownership first, then delete the account.",
+              additionalData: {
+                userId: id,
+                organizationId: userOrg.organizationId,
+              },
+              label,
+              status: 400,
+              shouldBeCaptured: false,
+            });
+          }
+        }
+
+        for (const userOrg of membershipsToRemove) {
+          // Entities move even when the membership is already gone: they still
+          // belong to the user being deleted.
+          const newOwnerId = userOrg.organization?.userId;
+
+          if (newOwnerId) {
+            await transferEntitiesToNewOwner({
+              tx,
+              id,
+              newOwnerId,
+              organizationId: userOrg.organizationId,
+              reason: "removal",
+            });
+          }
+
+          /** Remove the user from the workspace, inside this transaction. */
+          await revokeMembershipInTx(tx, {
+            userId: id,
+            organizationId: userOrg.organizationId,
+            allowMissingMembership: true,
           });
         }
 
-        /** Remove the user from the workspace, inside this transaction. */
-        await revokeMembershipInTx(tx, {
-          userId: id,
-          organizationId: userOrg.organizationId,
-        });
-      }
+        /** Update the user data */
 
-      /** Update the user data */
-
-      const randomId = generateId();
-      await tx.user.update({
-        where: { id },
-        data: {
-          email: `deleted+${randomId}${SOFT_DELETED_EMAIL_DOMAIN}`,
-          username: `deleted+${randomId}`,
-          firstName: "Deleted",
-          lastName: "User",
-          deletedAt: new Date(),
-        },
-      });
-      if (user.contact) {
-        /** Delete the user contact info */
-        await tx.userContact.delete({
-          where: { id: user.contact.id },
+        const randomId = generateId();
+        await tx.user.update({
+          where: { id },
+          data: {
+            email: `deleted+${randomId}${SOFT_DELETED_EMAIL_DOMAIN}`,
+            username: `deleted+${randomId}`,
+            firstName: "Deleted",
+            lastName: "User",
+            deletedAt: new Date(),
+          },
         });
-      }
-    });
+        if (user.contact) {
+          /** Delete the user contact info */
+          await tx.userContact.delete({
+            where: { id: user.contact.id },
+          });
+        }
+      },
+      // Moves every entity the user owns in each workspace, and the membership
+      // locks can wait on audit transactions that share-lock them (see
+      // filterUsersInOrg). The 5s default leaves too little room for both.
+      { timeout: 15_000 }
+    );
 
     /**
      * Delete the picture of the user
@@ -1901,9 +1894,13 @@ export { lockMembership };
  * membership lock, refuses the owner, deletes the membership and disconnects
  * every team member linked to the user in that workspace.
  *
- * A membership that no longer exists is not an error: the team-member links
- * are still cleared. Clearing `lastSelectedOrganizationId` is left to the
- * caller, after commit (see {@link clearLastSelectedOrganization}).
+ * A user without a membership in the workspace is refused with a 404, so a
+ * caller can only act on its own workspace's members. System callers that
+ * converge on "no access" (SCIM, account deletion) pass
+ * `allowMissingMembership`: for them a membership that is already gone is not
+ * an error, and the team-member links are still cleared. Clearing
+ * `lastSelectedOrganizationId` is left to the caller, after commit (see
+ * {@link clearLastSelectedOrganization}).
  *
  * @param tx - The surrounding transaction
  * @param args.userId - The member losing access
@@ -1911,10 +1908,15 @@ export { lockMembership };
  * @param args.actorOwnsWorkspace - For a member revoking another member:
  *   `access.ownsWorkspace` of the actor. Left undefined by system callers
  *   (SSO, SCIM, account deletion), which are not bound by the owner-only rule.
+ * @param args.allowMissingMembership - Treat a missing membership as already
+ *   revoked instead of refusing it
+ * @param args.actorUserId - The member doing the revoking, recorded on the
+ *   audit notes and events; left undefined by system callers
  * @returns The updated user row
- * @throws {ShelfError} 400 when the member owns the workspace; 403 when the
- *   actor does not own the workspace and the member's effective role needs
- *   the owner to change it
+ * @throws {ShelfError} 404 when the user is not a member and
+ *   `allowMissingMembership` is not set; 400 when the member owns the
+ *   workspace; 403 when the actor does not own the workspace and the member's
+ *   effective role needs the owner to change it
  */
 export async function revokeMembershipInTx(
   tx: Omit<ExtendedPrismaClient, ITXClientDenyList>,
@@ -1922,13 +1924,28 @@ export async function revokeMembershipInTx(
     userId,
     organizationId,
     actorOwnsWorkspace,
+    allowMissingMembership = false,
+    actorUserId,
   }: {
     userId: User["id"];
     organizationId: Organization["id"];
     actorOwnsWorkspace?: boolean;
+    allowMissingMembership?: boolean;
+    actorUserId?: User["id"];
   }
 ) {
   const persisted = await lockMembership(tx, { userId, organizationId });
+
+  if (!persisted && !allowMissingMembership) {
+    throw new ShelfError({
+      cause: null,
+      message: "User is not a member of this organization",
+      additionalData: { userId, organizationId },
+      label,
+      status: 404,
+      shouldBeCaptured: false,
+    });
+  }
 
   if (persisted && isWorkspaceOwner(persisted.roles)) {
     throw new ShelfError({
@@ -1971,6 +1988,15 @@ export async function revokeMembershipInTx(
   // The conditional delete stays the enforcing check for the owner rule; under
   // the lock it can only match nothing when the membership is already gone.
   await deleteMembershipUnlessOwner({ userId, organizationId }, tx);
+
+  // Membership removal does not cascade to audit assignments. Runs after the
+  // delete, under the membership lock, which an in-flight audit assignment
+  // also holds (FOR SHARE) until it commits: its rows are visible here.
+  await removeDepartedMemberFromOpenAudits(tx, {
+    userId,
+    organizationId,
+    actorUserId: actorUserId ?? null,
+  });
 
   return tx.user.update({
     where: { id: userId },
@@ -2028,18 +2054,27 @@ export async function clearLastSelectedOrganization({
  * @param args.organizationId - The workspace
  * @param args.actorOwnsWorkspace - `access.ownsWorkspace` of the member doing
  *   the revoking; undefined for system callers (see {@link revokeMembershipInTx})
+ * @param args.actorUserId - The member doing the revoking; undefined for
+ *   system callers
  * @returns The updated user row
- * @throws {ShelfError} 400 when the member owns the workspace; 403 when the
- *   actor may not revoke this member
+ * @throws {ShelfError} 404 when the user is not a member (unless
+ *   `allowMissingMembership`); 400 when the member owns the workspace; 403
+ *   when the actor may not revoke this member
  */
 export async function revokeAccessToOrganization({
   userId,
   organizationId,
   actorOwnsWorkspace,
+  allowMissingMembership,
+  actorUserId,
 }: {
   userId: User["id"];
   organizationId: Organization["id"];
   actorOwnsWorkspace?: boolean;
+  /** See {@link revokeMembershipInTx}. */
+  allowMissingMembership?: boolean;
+  /** See {@link revokeMembershipInTx}. */
+  actorUserId?: User["id"];
 }) {
   try {
     /**
@@ -2065,8 +2100,20 @@ export async function revokeAccessToOrganization({
       });
     }
 
-    const result = await db.$transaction((tx) =>
-      revokeMembershipInTx(tx, { userId, organizationId, actorOwnsWorkspace })
+    const result = await db.$transaction(
+      (tx) =>
+        revokeMembershipInTx(tx, {
+          userId,
+          organizationId,
+          actorOwnsWorkspace,
+          allowMissingMembership,
+          actorUserId,
+        }),
+      // The membership lock can wait on audit transactions that share-lock
+      // this member while assigning them (see filterUsersInOrg). Those hold
+      // it for milliseconds, but the 5s default leaves little room when
+      // several overlap; 15s matches the audit transactions' own budget.
+      { timeout: 15_000 }
     );
 
     await clearLastSelectedOrganization({ userId, organizationId });

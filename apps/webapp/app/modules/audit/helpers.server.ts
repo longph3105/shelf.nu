@@ -1,8 +1,10 @@
 import type { ITXClientDenyList } from "@prisma/client/runtime/library";
 import type { ExtendedPrismaClient } from "~/database/db.server";
+import { USER_NAME_SELECT } from "~/modules/user/fields";
 import { stripMarkdocDelimiters } from "~/utils/markdoc-sanitize";
 import {
   wrapAssetsWithDataForNote,
+  wrapNameForNote,
   wrapUserLinkForNote,
 } from "~/utils/markdoc-wrappers";
 import type { UserNameFields } from "~/utils/user";
@@ -61,15 +63,21 @@ export async function createAssetScanNote({
   organizationId,
   userId,
   isExpected,
+  count,
   tx,
   prefetchedUser,
 }: {
   auditSessionId: string;
   assetId: string;
-  /** Caller's organization — scopes the asset lookup to prevent cross-org IDOR */
+  /** Caller's organization. Scopes the asset lookup to prevent cross-org IDOR. */
   organizationId: string;
   userId: string;
   isExpected: boolean;
+  /**
+   * Units counted on this scan, for a quantity-tracked asset. The note then
+   * says "counted 8 of 14". Omit for individual assets and uncounted scans.
+   */
+  count?: AuditScanNoteCount | null;
   tx: any; // Prisma transaction client
   prefetchedUser?: (UserNameFields & { id: string }) | null;
 }) {
@@ -109,7 +117,85 @@ export async function createAssetScanNote({
       type: "UPDATE",
       content: `${wrapUserLinkForNote({
         ...scanner,
-      })} scanned ${assetStatus} asset ${assetLink}.`,
+      })} scanned ${assetStatus} asset ${assetLink}${
+        count ? ` and counted ${describeNoteCount(count)}` : ""
+      }.`,
+    },
+  });
+}
+
+/** Units counted on one audit row, as an audit note words them. */
+export type AuditScanNoteCount = {
+  found: number;
+  /** The row's expected-units snapshot, or null when the asset was not expected. */
+  expected: number | null;
+};
+
+/** "8 of 14" when there is an expectation, "8 units" when there is not. */
+function describeNoteCount({ found, expected }: AuditScanNoteCount): string {
+  if (expected === null) return `${found} ${found === 1 ? "unit" : "units"}`;
+  return `${found} of ${expected}`;
+}
+
+/**
+ * Creates an automatic note when the count on a quantity-tracked audit row is
+ * changed by scanning the asset again.
+ *
+ * @param args.from - the count before this change, null when it had none
+ * @param args.count - the new count and the row's expectation
+ */
+export async function createAuditCountUpdatedNote({
+  auditSessionId,
+  assetId,
+  organizationId,
+  userId,
+  from,
+  count,
+  tx,
+  prefetchedUser,
+  prefetchedAsset,
+}: {
+  auditSessionId: string;
+  assetId: string;
+  /** Caller's organization. Scopes the asset lookup to prevent cross-org IDOR. */
+  organizationId: string;
+  userId: string;
+  from: number | null;
+  count: AuditScanNoteCount;
+  tx: Omit<ExtendedPrismaClient, ITXClientDenyList>;
+  prefetchedUser?: (UserNameFields & { id: string }) | null;
+  /** The asset as the caller already read it, already checked against `organizationId`. */
+  prefetchedAsset?: { id: string; title: string } | null;
+}) {
+  const [asset, scanner] = await Promise.all([
+    prefetchedAsset ??
+      tx.asset.findFirst({
+        // eslint-disable-next-line local-rules/require-archived-at-check-on-asset-queries -- why: title lookup for an audit note; an archived asset in the audit must still be named
+        where: { id: assetId, organizationId },
+        select: { id: true, title: true },
+      }),
+    prefetchedUser ??
+      tx.user.findUnique({
+        where: { id: userId },
+        select: { id: true, ...USER_NAME_SELECT },
+      }),
+  ]);
+
+  if (!asset || !scanner) {
+    return;
+  }
+
+  const assetLink = wrapAssetsWithDataForNote(asset, "counted");
+  const previous = from === null ? "" : ` (was ${from})`;
+
+  await tx.auditNote.create({
+    data: {
+      auditSessionId,
+      userId: scanner.id,
+      type: "UPDATE",
+      content: `${wrapUserLinkForNote({
+        ...scanner,
+      })} recounted ${assetLink}: ${describeNoteCount(count)}${previous}.`,
     },
   });
 }
@@ -401,11 +487,15 @@ export async function createAuditUpdateNote({
   // Build the content describing the changes
   const changeDescriptions = changes.map((change) => {
     const fieldLabel = change.field === "name" ? "audit name" : change.field;
-    // `from`/`to` are user-supplied values (the audit name, for one) rendered
-    // as literal text in a Markdoc note.
-    return `- **${fieldLabel}**: "${stripMarkdocDelimiters(
-      String(change.from ?? "")
-    )}" → "${stripMarkdocDelimiters(String(change.to ?? ""))}"`;
+    // `from`/`to` are user-supplied values (the audit name, for one), so each
+    // goes inside a `name` tag; an empty value shows as an empty pair of quotes.
+    const formatValue = (value: unknown) => {
+      const text = String(value ?? "");
+      return text.trim() ? wrapNameForNote(text) : '""';
+    };
+    return `- **${fieldLabel}**: ${formatValue(change.from)} → ${formatValue(
+      change.to
+    )}`;
   });
 
   const content = `${wrapUserLinkForNote({
@@ -631,111 +721,77 @@ export async function createDueDateChangedNote({
 }
 
 /**
- * Creates an automatic note when an assignee is added to an audit.
+ * Creates ONE automatic note for an assignee change on an audit, naming every
+ * person added and every person removed in that edit. One note per edit, not
+ * one per person, so assigning a ten-person team does not push ten lines into
+ * the Activity tab.
  */
-export async function createAssigneeAddedNote({
+export async function createAssigneesChangedNote({
   auditSessionId,
   userId,
-  assigneeUserId,
+  addedUserIds,
+  removedUserIds,
   tx,
 }: {
   auditSessionId: string;
+  /** The user making the change. */
   userId: string;
-  assigneeUserId: string;
+  addedUserIds: string[];
+  removedUserIds: string[];
   tx: any; // Prisma transaction client
 }) {
-  const [updater, assignee] = await Promise.all([
-    tx.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        firstName: true,
-        lastName: true,
-        displayName: true,
-      },
-    }),
-    tx.user.findUnique({
-      where: { id: assigneeUserId },
-      select: {
-        id: true,
-        firstName: true,
-        lastName: true,
-        displayName: true,
-      },
-    }),
-  ]);
-
-  if (!updater || !assignee) {
-    return; // Skip note creation if users not found
+  if (addedUserIds.length === 0 && removedUserIds.length === 0) {
+    return;
   }
 
-  const content = `${wrapUserLinkForNote({
-    ...updater,
-  })} added assignee: ${wrapUserLinkForNote({
-    ...assignee,
-  })}.`;
-
-  await tx.auditNote.create({
-    data: {
-      auditSessionId,
-      userId: updater.id,
-      type: "UPDATE",
-      content,
-    },
+  const userIds = Array.from(
+    new Set([userId, ...addedUserIds, ...removedUserIds])
+  );
+  const users: Array<UserNameFields & { id: string }> = await tx.user.findMany({
+    where: { id: { in: userIds } },
+    select: { id: true, ...USER_NAME_SELECT },
   });
-}
+  const byId = new Map(users.map((user) => [user.id, user]));
 
-/**
- * Creates an automatic note when an assignee is removed from an audit.
- */
-export async function createAssigneeRemovedNote({
-  auditSessionId,
-  userId,
-  assigneeUserId,
-  tx,
-}: {
-  auditSessionId: string;
-  userId: string;
-  assigneeUserId: string;
-  tx: any; // Prisma transaction client
-}) {
-  const [updater, assignee] = await Promise.all([
-    tx.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        firstName: true,
-        lastName: true,
-        displayName: true,
-      },
-    }),
-    tx.user.findUnique({
-      where: { id: assigneeUserId },
-      select: {
-        id: true,
-        firstName: true,
-        lastName: true,
-        displayName: true,
-      },
-    }),
-  ]);
-
-  if (!updater || !assignee) {
-    return; // Skip note creation if users not found
+  const updater = byId.get(userId);
+  if (!updater) {
+    return; // Skip note creation if the updater is not found
   }
 
-  const content = `${wrapUserLinkForNote({
-    ...updater,
-  })} removed assignee: ${wrapUserLinkForNote({
-    ...assignee,
-  })}.`;
+  const linkList = (ids: string[]) =>
+    ids
+      .map((id) => byId.get(id))
+      .filter((user): user is UserNameFields & { id: string } => !!user)
+      .map((user) => wrapUserLinkForNote({ ...user }));
+
+  const parts: string[] = [];
+  const added = linkList(addedUserIds);
+  if (added.length > 0) {
+    parts.push(
+      `added ${added.length === 1 ? "assignee" : "assignees"}: ${added.join(
+        ", "
+      )}`
+    );
+  }
+  const removed = linkList(removedUserIds);
+  if (removed.length > 0) {
+    parts.push(
+      `removed ${
+        removed.length === 1 ? "assignee" : "assignees"
+      }: ${removed.join(", ")}`
+    );
+  }
+
+  if (parts.length === 0) {
+    return; // Every referenced user is gone; nothing meaningful to record
+  }
 
   await tx.auditNote.create({
     data: {
       auditSessionId,
       userId: updater.id,
       type: "UPDATE",
-      content,
+      content: `${wrapUserLinkForNote({ ...updater })} ${parts.join(" and ")}.`,
     },
   });
 }

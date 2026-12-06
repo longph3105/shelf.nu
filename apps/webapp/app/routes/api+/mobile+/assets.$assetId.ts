@@ -44,6 +44,10 @@ import {
   resolveDisplayCode,
   serializeDisplayCode,
 } from "~/modules/barcode/display";
+import {
+  getLinkTitles,
+  linkTitlesByField,
+} from "~/modules/link-preview/service.server";
 import { USER_NAME_SELECT } from "~/modules/user/fields";
 import {
   canSeeBooking,
@@ -52,6 +56,11 @@ import {
 } from "~/utils/booking-authorization.server";
 import { makeShelfError } from "~/utils/error";
 import { getParams } from "~/utils/http.server";
+import {
+  PermissionAction,
+  PermissionEntity,
+} from "~/utils/permissions/permission.data";
+import { hasPermission } from "~/utils/permissions/permission.validator.server";
 import { canUseBarcodes } from "~/utils/subscription.server";
 import { resolveTeamMemberName } from "~/utils/user";
 
@@ -78,7 +87,22 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     // here; the filtering happens below, after shaping. `access.bookings.seeAll`
     // is the booking screen's own read gate, which `activeBooking.canOpen`
     // answers in advance.
-    const { access } = await getMobileUserContext(user.id, organizationId);
+    const { access, roles } = await getMobileUserContext(
+      user.id,
+      organizationId
+    );
+
+    // Activity notes are readable only with `note: read`, as on the web asset
+    // page. Passing `roles` keeps this a static matrix lookup (no query). A
+    // caller without it gets `notes: []`, so the response keeps its shape.
+    const canReadNotes = await hasPermission({
+      userId: user.id,
+      organizationId,
+      roles,
+      workspace: access.workspaceGrants,
+      entity: PermissionEntity.note,
+      action: PermissionAction.read,
+    });
 
     const storedAsset = await db.asset.findUnique({
       // eslint-disable-next-line local-rules/require-archived-at-check-on-asset-queries -- why: the asset's own detail screen must still load an archived asset
@@ -246,7 +270,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
             },
           },
           orderBy: { createdAt: "desc" as const },
-          take: 25,
+          // No rows for a caller without `note: read`; the field stays.
+          take: canReadNotes ? 25 : 0,
         },
         customFields: {
           select: {
@@ -257,6 +282,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
                 id: true,
                 name: true,
                 type: true,
+                format: true,
                 helpText: true,
                 active: true,
               },
@@ -270,10 +296,20 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       return data({ error: { message: "Asset not found" } }, { status: 404 });
     }
 
-    const [refreshedAsset] = await refreshExpiredAssetImages([storedAsset], {
-      organizationId,
-      ...ASSET_IMAGE_RESIGN_LIMITS,
-    });
+    // The values the screen shows: those of active fields.
+    const shownValues = storedAsset.customFields.filter(
+      ({ customField }) => customField.active
+    );
+
+    // Read together, neither depending on the other. `linkTitles` holds the
+    // titles for the links in the values shown, and never throws.
+    const [[refreshedAsset], linkTitles] = await Promise.all([
+      refreshExpiredAssetImages([storedAsset], {
+        organizationId,
+        ...ASSET_IMAGE_RESIGN_LIMITS,
+      }),
+      getLinkTitles({ organizationId, values: shownValues }),
+    ]);
 
     // The companion prints `custodian.name` as it arrives, in the custody
     // card and in every `custodyList` row. The stored `TeamMember.name` can
@@ -358,6 +394,14 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       custodyAvailable: number;
     } | null = null;
     /**
+     * Units free to hand over right now, the figure the web labels "Free now":
+     * total minus custody, units in kits and units out, from the availability
+     * engine. Reservations are not subtracted. Sent for every QUANTITY_TRACKED
+     * asset, including one whose `quantityBreakdown` is null because its units
+     * sit only in kits; null for INDIVIDUAL assets.
+     */
+    let freeNow: number | null = null;
+    /**
      * Where a pool's units can be taken from (additive). The same summary the
      * web asset page ships to its Assign dialog: `multiSource` is true only
      * for a pool placed at two or more locations, and `options` then lists
@@ -385,6 +429,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
         }),
       ]);
       custodySources = sources;
+      freeNow = rows.freeNow;
       const breakdown = getQuantityData(rows);
       quantityBreakdown = breakdown
         ? {
@@ -567,6 +612,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     return data({
       asset: {
         ...assetData,
+        // Empty for a caller without `note: read`: the query takes none.
+        notes: assetData.notes,
         // why: `assetData` carries the RAW image columns. Take the resolved
         // ones from the helper so an asset with no image of its own renders
         // its model's cover image on the detail screen.
@@ -616,6 +663,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
         // assets and for QUANTITY_TRACKED assets with no custody/booking
         // activity (see getQuantityData's null contract).
         quantityBreakdown,
+        // Free now (additive, see above). A top-level field, not part of
+        // `quantityBreakdown`, so it arrives even when the breakdown is null.
+        freeNow,
         // Where the pool's units can be taken from (additive, see above).
         // Null for INDIVIDUAL assets.
         custodySources,
@@ -639,6 +689,11 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
         // workspace without alternative barcodes must not receive barcode
         // rows, matching every other mobile barcode surface.
         barcodes: barcodesAllowed ? detailBarcodes : [],
+        // Additive: page titles and workspace names for the links in
+        // `customFields`, keyed by custom field id. Keyed on the server: the
+        // phone's URL implementation cannot reproduce link keys for every
+        // host (see `FieldLinkTitles` in @shelf/links).
+        fieldLinkTitles: linkTitlesByField(shownValues, linkTitles),
       },
     });
   } catch (cause) {

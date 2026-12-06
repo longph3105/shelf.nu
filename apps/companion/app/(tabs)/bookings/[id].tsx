@@ -1,5 +1,6 @@
 import {
   archivedAssetsRefusal,
+  BOOKING_PSEUDO_STATUS_LABELS,
   BOOKING_RESERVE_BLOCKED_LABELS,
   DELETE_CONSEQUENCE_LABELS,
   EXPLICIT_REQUIREMENT_LABELS,
@@ -22,7 +23,11 @@ import {
 } from "react-native";
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter, useFocusEffect } from "expo-router";
+import {
+  approveBookingBody,
+  bookingApprovalView,
+} from "@/lib/booking-approval-view";
 import { pushIntoTab } from "@/lib/navigation";
 import { formatPersonName } from "@/lib/person-name";
 import { TagChip } from "@/components/tag-chip";
@@ -30,7 +35,6 @@ import {
   consumeBookingDirty,
   markBookingsListDirty,
 } from "@/lib/booking-refresh";
-import { useFocusEffect } from "@react-navigation/native";
 import { Ionicons } from "@expo/vector-icons";
 import {
   api,
@@ -44,11 +48,8 @@ import {
 import { useOrg } from "@/lib/org-context";
 import { useAuth } from "@/lib/auth-context";
 import { userHasPermission } from "@/lib/permissions";
-import {
-  archivedLeftOutNote,
-  assetBadgeStatus,
-  isArchivedAsset,
-} from "@/lib/archived-assets";
+import { assetBadgeStatus, isArchivedAsset } from "@/lib/archived-assets";
+import { duplicateLeftOutNote } from "@/lib/booking-duplicate-note";
 import {
   MODEL_SHORTFALL_NOTICE,
   modelShortfallLabel,
@@ -77,9 +78,20 @@ import { announce } from "@/lib/a11y";
 import { submitFromSheet } from "@/lib/sheet-submit";
 import { maybeAskForReview } from "@/lib/review-prompt";
 import { canOfferQuickCheckout } from "@/lib/booking-quick-actions";
+import {
+  canOfferDiscardDraft,
+  discardOutcome,
+} from "@/lib/booking-discard-draft";
+import { buildExtendPayload, canOfferExtend } from "@/lib/booking-extend";
 import { BOOKING_METHOD } from "@/lib/booking-method";
+import {
+  bookingScanHref,
+  takeScannerOpening,
+  type BookingScanAction,
+} from "@/lib/booking-scan-route";
 import { CheckoutSourceSheet } from "@/components/checkout-source-sheet";
 import ConfirmDeleteSheet from "@/components/confirm-delete-sheet";
+import { ExtendBookingSheet } from "@/components/bookings/extend-booking-sheet";
 import { questionsForCheckouts } from "@/lib/custody-source-options";
 import {
   hasAssetsLeftToCheckOut,
@@ -87,7 +99,7 @@ import {
 } from "@/lib/booking-reservation-checkout";
 import { BookingAssetsSearch } from "@/components/bookings/booking-assets-search";
 import { BookingKitHeader } from "@/components/bookings/booking-kit-header";
-import { ExpandableText } from "@/components/shared/expandable-text";
+import { LinkedParagraph } from "@/components/links/linked-paragraph";
 import {
   bookingRowKey,
   buildBookingRows,
@@ -155,7 +167,7 @@ function BookingDetailScreen({ id }: { id: string }) {
   const { user } = useAuth();
   const { colors, statusBadge, bookingStatusBadge } = useTheme();
   const styles = useStyles();
-  const { formatDateTime } = useDateFormatter();
+  const { formatDateTime, prefs } = useDateFormatter();
 
   const [booking, setBooking] = useState<BookingDetail | null>(null);
   const [checkedInAssetIds, setCheckedInAssetIds] = useState<string[]>([]);
@@ -192,13 +204,14 @@ function BookingDetailScreen({ id }: { id: string }) {
     questions: CheckoutSourceQuestion[];
     onConfirm: (sourceLocations: Record<string, string | null>) => void;
   } | null>(null);
-  // Per-booking lifecycle-action availability (cancel/archive/duplicate/delete),
+  // Per-booking lifecycle-action availability (extend/cancel/archive/duplicate/delete),
   // computed server-side mirroring the web ActionsDropdown gating.
   const [bookingActions, setBookingActions] = useState<
     BookingDetailResponse["bookingActions"]
   >({
     canCancel: false,
     canArchive: false,
+    canDiscardDraft: false,
     canDuplicate: false,
     canDelete: false,
   });
@@ -206,6 +219,14 @@ function BookingDetailScreen({ id }: { id: string }) {
   const [showActionsMenu, setShowActionsMenu] = useState(false);
   // The typed-name delete confirmation (see ConfirmDeleteSheet).
   const [showDeleteSheet, setShowDeleteSheet] = useState(false);
+  // The new-end picker (see ExtendBookingSheet).
+  const [showExtendSheet, setShowExtendSheet] = useState(false);
+  // One Date per stored end: the sheet hands it to the native picker as its
+  // floor, and a fresh object on every render would re-key that picker.
+  const bookingEnd = useMemo(
+    () => (booking?.to ? new Date(booking.to) : null),
+    [booking?.to]
+  );
 
   /**
    * The member's access; booking item rules below read
@@ -316,8 +337,14 @@ function BookingDetailScreen({ id }: { id: string }) {
     setCanQuickCheckout(canOfferQuickCheckout(data));
     setBookingActions(data.bookingActions);
     setSourceQuestions(data.checkoutSourceQuestions ?? []);
-    // Clear stale selections — checked-in assets are no longer selectable
+    // Clear stale selections: checked-in assets are no longer selectable
     setSelectedAssetIds(new Set());
+    // A booking that can no longer be checked out (a request pending approval
+    // again, or a status change) leaves check-out selection, whose cancel
+    // toggle the screen no longer shows.
+    if (!data.canCheckout) {
+      setSelectMode((mode) => (mode === "checkout" ? null : mode));
+    }
     lastFetchedAt.current = Date.now();
   }, [id, currentOrg]);
 
@@ -351,6 +378,26 @@ function BookingDetailScreen({ id }: { id: string }) {
       fetchBooking().finally(() => setIsLoading(false));
     }, [fetchBooking, booking, id])
   );
+
+  // True while a push to the booking scanner is in flight, so a second fast
+  // tap on a Scan button is ignored instead of stacking a second scanner.
+  // Cleared whenever this screen gains focus again.
+  const scannerOpening = useRef(false);
+  useFocusEffect(
+    useCallback(() => {
+      scannerOpening.current = false;
+    }, [])
+  );
+  const openBookingScanner = (action: BookingScanAction) => {
+    if (!booking || !takeScannerOpening(scannerOpening)) return;
+    try {
+      router.push(bookingScanHref(booking, action));
+    } catch (error) {
+      // A push that never leaves this screen would never clear the gate.
+      scannerOpening.current = false;
+      throw error;
+    }
+  };
 
   const onRefresh = async () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -744,18 +791,26 @@ function BookingDetailScreen({ id }: { id: string }) {
     startQuantityPicker();
   };
 
+  // A reservation that will wait for approval is a request, and the prompt,
+  // the button and the success message must say so; otherwise the pending
+  // state that follows reads as a failure.
+  const approvalView = bookingApprovalView(booking);
+  const { reservationIsRequest } = approvalView;
+
   const handleReserve = () => {
     if (!booking || !currentOrg) return;
     Alert.alert(
-      "Reserve Booking",
-      `Reserve "${booking.name}"? This confirms the booking and checks for conflicts.`,
+      reservationIsRequest ? "Request Reservation" : "Reserve Booking",
+      reservationIsRequest
+        ? `Request "${booking.name}"? The items are held while an administrator or manager reviews the request. You will be notified by email.`
+        : `Reserve "${booking.name}"? This confirms the booking and checks for conflicts.`,
       [
         { text: "Cancel", style: "cancel" },
         {
-          text: "Reserve",
+          text: reservationIsRequest ? "Request" : "Reserve",
           onPress: async () => {
             setIsActioning(true);
-            const { error: err } = await api.reserveBooking(
+            const { data: reserved, error: err } = await api.reserveBooking(
               currentOrg.id,
               booking.id,
               getTimeZone()
@@ -766,11 +821,20 @@ function BookingDetailScreen({ id }: { id: string }) {
               return;
             }
             Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-            // Mutation changed this booking — force the list to refetch.
+            // Mutation changed this booking: force the list to refetch.
             markBookingsListDirty();
-            Alert.alert("Reserved", `"${booking.name}" is now reserved.`, [
-              { text: "OK", onPress: () => fetchBooking() },
-            ]);
+            // What the reservation became, from the server's write; the
+            // prediction made when the booking loaded is only the fallback
+            // for an older server.
+            const becameRequest =
+              reserved?.isPendingApproval ?? reservationIsRequest;
+            Alert.alert(
+              becameRequest ? "Request sent" : "Reserved",
+              becameRequest
+                ? `"${booking.name}" is waiting for approval. You will receive an email once it has been reviewed.`
+                : `"${booking.name}" is now reserved.`,
+              [{ text: "OK", onPress: () => fetchBooking() }]
+            );
           },
         },
       ]
@@ -824,9 +888,54 @@ function BookingDetailScreen({ id }: { id: string }) {
     );
   };
 
-  // ── Lifecycle actions (cancel / archive / delete / duplicate) ──────────
+  // ── Lifecycle actions (extend / cancel / archive / delete / duplicate) ──
   // Each is permission/status-gated server-side AND only offered when the
   // detail endpoint's `bookingActions` flag says this role/status may use it.
+
+  // Approve a pending reservation request. Offered only when the detail
+  // endpoint says this caller may decide it (`canApprove`), which is the same
+  // `booking:approve` answer the web button and the endpoint enforce.
+  const handleApprove = () => {
+    if (!booking || !currentOrg) return;
+    Alert.alert(
+      "Approve booking request",
+      `Approve "${booking.name}"? The custodian will be notified by email and the booking can then be checked out.`,
+      [
+        { text: "Not now", style: "cancel" },
+        {
+          text: "Approve",
+          onPress: async () => {
+            const body = approveBookingBody(booking);
+            if (!body) {
+              // Approve is only offered with a version; reload to get one.
+              Alert.alert(
+                "Couldn't approve",
+                "Reload the booking and try again."
+              );
+              fetchBooking();
+              return;
+            }
+            setIsActioning(true);
+            const { error: err } = await api.approveBooking(
+              currentOrg.id,
+              body
+            );
+            setIsActioning(false);
+            if (err) {
+              Alert.alert("Couldn't approve", err);
+              // Show the booking as the server has it: it may already be
+              // approved by someone else.
+              fetchBooking();
+              return;
+            }
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            markBookingsListDirty();
+            fetchBooking();
+          },
+        },
+      ]
+    );
+  };
 
   const handleCancel = () => {
     if (!booking || !currentOrg) return;
@@ -889,6 +998,54 @@ function BookingDetailScreen({ id }: { id: string }) {
     );
   };
 
+  // Discarding a draft archives it: it leaves the caller's list but stays in
+  // the workspace history, so a plain confirm is enough.
+  const handleDiscardDraft = () => {
+    if (!booking || !currentOrg) return;
+    Alert.alert(
+      "Discard Draft",
+      `Discard "${booking.name}"? It moves to your archived bookings.`,
+      [
+        { text: "Keep draft", style: "cancel" },
+        {
+          text: "Discard",
+          style: "destructive",
+          onPress: async () => {
+            setIsActioning(true);
+            const { error: err } = await api.discardDraftBooking(
+              currentOrg.id,
+              booking.id
+            );
+            // An error can still mean the discard landed (a timed-out
+            // response), so re-read the booking before reporting a failure.
+            const outcome = err
+              ? discardOutcome(
+                  (await api.booking(booking.id, currentOrg.id)).data
+                    ?.booking ?? null
+                )
+              : "landed";
+            setIsActioning(false);
+            // Either way the booking may have changed: refresh list and detail.
+            markBookingsListDirty();
+            fetchBooking();
+            if (outcome === "unknown") {
+              Alert.alert(
+                "Discard status unknown",
+                "We couldn't confirm whether the draft was discarded. Pull to refresh to check its status."
+              );
+              return;
+            }
+            if (outcome === "not-landed") {
+              Alert.alert("Couldn't discard", err ?? "Please try again.");
+              return;
+            }
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          },
+        },
+      ]
+    );
+  };
+
   // A permanent delete asks for the booking's name to be typed first, the
   // same rule as the webapp's delete dialog.
   const handleDelete = () => {
@@ -917,6 +1074,34 @@ function BookingDetailScreen({ id }: { id: string }) {
     router.back();
   };
 
+  /**
+   * Sends the end picked in the extend sheet. The wall clock travels with the
+   * preference zone the sheet's picker edits in, as on the booking forms.
+   *
+   * @param newEnd - The end the user confirmed
+   * @returns The server's refusal, or `null` once the booking is extended
+   */
+  const performExtend = async (newEnd: Date): Promise<string | null> => {
+    if (!booking || !currentOrg) return "Please try again.";
+    const { data, error: err } = await api.extendBooking(
+      currentOrg.id,
+      buildExtendPayload(booking.id, newEnd, prefs.timeZone)
+    );
+    if (err || !data) return err || "Please try again.";
+    setShowExtendSheet(false);
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    // Mutation changed this booking: force the list to refetch.
+    markBookingsListDirty();
+    Alert.alert(
+      "Booking extended",
+      `"${booking.name}" now ends ${formatDateTime(
+        new Date(data.booking.to)
+      )}.`,
+      [{ text: "OK", onPress: () => fetchBooking() }]
+    );
+    return null;
+  };
+
   const handleDuplicate = () => {
     if (!booking || !currentOrg) return;
     Alert.alert(
@@ -942,10 +1127,11 @@ function BookingDetailScreen({ id }: { id: string }) {
             markBookingsListDirty();
             // Open the new draft's edit screen so the user can adjust dates etc.
             router.push(`/(tabs)/bookings/edit?id=${dup.booking.id}`);
-            // Archived assets cannot be booked, so the copy left them out.
-            // Say so, as the web does, instead of letting it look complete.
-            const droppedNote = archivedLeftOutNote(dup.droppedArchivedCount);
-            if (droppedNote) Alert.alert("Booking duplicated", droppedNote);
+            // Archived assets cannot be booked, and model reservations are
+            // capped at what the dates have free, so the copy can leave things
+            // out. Say so, as the web does, instead of letting it look complete.
+            const leftOutNote = duplicateLeftOutNote(dup);
+            if (leftOutNote) Alert.alert("Booking duplicated", leftOutNote);
           },
         },
       ]
@@ -953,7 +1139,7 @@ function BookingDetailScreen({ id }: { id: string }) {
   };
 
   // Build the available lifecycle actions for the overflow menu. Order: the
-  // non-destructive Duplicate first, destructive ones last.
+  // non-destructive Extend and Duplicate first, destructive ones last.
   const lifecycleActions: {
     key: string;
     label: string;
@@ -961,6 +1147,14 @@ function BookingDetailScreen({ id }: { id: string }) {
     destructive: boolean;
     onPress: () => void;
   }[] = [];
+  if (canOfferExtend(bookingActions))
+    lifecycleActions.push({
+      key: "extend",
+      label: "Extend booking",
+      icon: "time-outline",
+      destructive: false,
+      onPress: () => setShowExtendSheet(true),
+    });
   if (bookingActions.canDuplicate)
     lifecycleActions.push({
       key: "duplicate",
@@ -976,6 +1170,14 @@ function BookingDetailScreen({ id }: { id: string }) {
       icon: "archive-outline",
       destructive: false,
       onPress: handleArchive,
+    });
+  if (canOfferDiscardDraft(bookingActions))
+    lifecycleActions.push({
+      key: "discardDraft",
+      label: "Discard draft",
+      icon: "archive-outline",
+      destructive: true,
+      onPress: handleDiscardDraft,
     });
   if (bookingActions.canCancel)
     lifecycleActions.push({
@@ -1590,6 +1792,7 @@ function BookingDetailScreen({ id }: { id: string }) {
           // Reinstating uses the web's archive grant (admins and owners).
           canReinstate: userHasPermission({
             roles: currentOrg?.roles,
+            workspace: currentOrg,
             entity: "asset",
             action: "archive",
           }),
@@ -1669,16 +1872,19 @@ function BookingDetailScreen({ id }: { id: string }) {
    * the server will accept: the `booking:checkout` permission, and — for a
    * restricted role, whose writes are scoped to their own bookings — being the
    * booking's creator or its custodian. Offering either to someone the server
-   * would reject just trades a visible button for a 403.
+   * would reject just trades a visible button for a 403. A pending request is
+   * never checked out, by anyone: it is approved first, as on the web.
    */
   const canUseProgressiveCheckout =
     canPartialCheckout &&
     userHasPermission({
       roles: currentOrg?.roles,
+      workspace: currentOrg,
       entity: "booking",
       action: "checkout",
     }) &&
-    mayWriteThisBooking;
+    mayWriteThisBooking &&
+    approvalView.mayCheckOutNow;
 
   /**
    * Whether the server accepts this member changing this booking's items. A
@@ -1764,7 +1970,7 @@ function BookingDetailScreen({ id }: { id: string }) {
             <Text style={styles.searchEmpty}>
               No assets match &ldquo;{searchTerm.trim()}&rdquo;
             </Text>
-          ) : null
+          ) : undefined
         }
         ListHeaderComponent={
           <View style={styles.header}>
@@ -1790,14 +1996,33 @@ function BookingDetailScreen({ id }: { id: string }) {
                     {formatStatus(booking.status)}
                   </Text>
                 </View>
+                {approvalView.isPending ? (
+                  // Approval pill: web parity for the derived pending state.
+                  // The server also refuses checkout while pending and sends
+                  // `canCheckout: false`, so this is display-only.
+                  <View
+                    style={[
+                      styles.statusBadgeLg,
+                      { backgroundColor: colors.warningBg },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.statusTextLg,
+                        { color: colors.warningText },
+                      ]}
+                    >
+                      {BOOKING_PSEUDO_STATUS_LABELS.PENDING_APPROVAL}
+                    </Text>
+                  </View>
+                ) : null}
               </View>
 
               {booking.description ? (
-                <ExpandableText
+                <LinkedParagraph
                   key={booking.id}
                   text={booking.description}
-                  label="description"
-                  numberOfLines={3}
+                  expandable={{ label: "description", numberOfLines: 3 }}
                   style={styles.description}
                   testID="booking-description"
                 />
@@ -1988,7 +2213,267 @@ function BookingDetailScreen({ id }: { id: string }) {
               </Text>
             ) : null}
 
-            {/* Action buttons */}
+            {/* The status action leads: approve a pending request, check out a
+                reserved booking, check in one that is out. Item editing follows,
+                because on a booking that is ready to move, moving it is what the
+                operator came to do. Mirrors the web booking header, where the
+                status action is the primary button. */}
+            {/* A pending reservation request offers Approve in place of the
+                check-out paths: the server refuses check-out until it is
+                approved, and `canApprove` is the server's own answer on who
+                may decide it. */}
+            {approvalView.showApprove && (
+              <TouchableOpacity
+                style={styles.actionButton}
+                onPress={handleApprove}
+                disabled={isActioning}
+                accessibilityLabel="Approve this booking request"
+                accessibilityRole="button"
+              >
+                <Ionicons
+                  name="checkmark-circle-outline"
+                  size={18}
+                  color={colors.primaryForeground}
+                />
+                <Text style={styles.actionButtonText}>Approve request</Text>
+              </TouchableOpacity>
+            )}
+
+            {/* Full check-out is RESERVED-only (web parity); the loader's
+                canCheckout reflects that. It is hidden when the workspace
+                requires explicit check-out for this role, which leaves
+                "Select to Check Out" below as the way to check out.
+                Unassigned reservations don't hide it: handleCheckout names
+                them and asks before checking out. */}
+            {canCheckout && canQuickCheckout && (
+              <TouchableOpacity
+                style={styles.actionButton}
+                onPress={() => void handleCheckout()}
+                accessibilityLabel="Check out all assets in this booking"
+                accessibilityRole="button"
+              >
+                <Ionicons
+                  name="log-out-outline"
+                  size={18}
+                  color={colors.primaryForeground}
+                />
+                <Text style={styles.actionButtonText}>
+                  Check Out All Assets
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {/* The one line that says why the one-tap check-out is missing:
+                the workspace's rule for this role. The scan and select paths
+                below are how they check out. Same words as the web's settings
+                card, from @shelf/labels. */}
+            {canCheckout && !canQuickCheckout && (
+              <Text style={styles.explicitRequirementHint}>
+                {EXPLICIT_REQUIREMENT_LABELS.CHECKOUT.PHONE_HINT}
+              </Text>
+            )}
+
+            {/* Book-by-model: a RESERVED booking with unfulfilled reservations
+                offers the fulfil-and-check-out SCANNER
+                (`bookingAction=fulfil`): it shows what's reserved, the
+                operator scans the physical units, and on submit the scanned
+                units are assigned AND the booking is checked out in one call
+                (`fulfilAndCheckOut`) — web parity with the web
+                `fulfil-and-checkout` scanner. The scan need not cover every
+                reserved unit; whatever it leaves unassigned stays open on the
+                booking, and the scanner confirms that before submitting.
+                Scan-first IS the point of book-by-model: reserve the count
+                now, scan the items when you grab them, no browse picker.
+                (Browse to Add below stays for hand-picking.) Gated on adding
+                items past DRAFT, like the add/browse affordances below: a
+                member who may not add items to a RESERVED booking cannot
+                complete the assign and check-out flow, so showing the CTA
+                would only lead to a rejected submit. Hidden while the request
+                waits for approval too: it is approved first, then checked
+                out. */}
+            {booking.status === "RESERVED" &&
+              canAddItems &&
+              approvalView.mayCheckOutNow &&
+              hasOutstandingModelRequests && (
+                <TouchableOpacity
+                  style={styles.actionButton}
+                  onPress={() => openBookingScanner("fulfil")}
+                  accessibilityLabel={`Scan to assign ${
+                    booking.outstandingModelUnitCount
+                  } reserved unit${
+                    booking.outstandingModelUnitCount === 1 ? "" : "s"
+                  } and check out`}
+                  accessibilityRole="button"
+                >
+                  <Ionicons
+                    name="scan"
+                    size={18}
+                    color={colors.primaryForeground}
+                  />
+                  <Text style={styles.actionButtonText}>
+                    Scan to assign & check out
+                  </Text>
+                </TouchableOpacity>
+              )}
+
+            {(canCheckin || canCheckinAll) && (
+              <View style={styles.checkinActions}>
+                {/* Quick "Check In All" is hidden when the workspace requires
+                    explicit check-in for this role — the scan/select paths
+                    below remain (they ARE explicit check-in). Mirrors web's
+                    CheckinDropdown, which offers this "Quick check-in" (full
+                    checkinBooking = return all remaining) on any ongoing
+                    booking, partial included — including one whose rows were
+                    all added after check-out, which the explicit paths below
+                    cannot act on because nothing on it ever left. */}
+                {canCheckinAll && (
+                  <TouchableOpacity
+                    style={styles.actionButton}
+                    onPress={handleFullCheckin}
+                    accessibilityLabel="Check in all assets"
+                    accessibilityRole="button"
+                  >
+                    <Ionicons
+                      name="log-in-outline"
+                      size={18}
+                      color={colors.primaryForeground}
+                    />
+                    <Text style={styles.actionButtonText}>Check In All</Text>
+                  </TouchableOpacity>
+                )}
+
+                {/* The check-in twin of the explicit check-out hint above. */}
+                {canCheckin && !canQuickCheckin && (
+                  <Text style={styles.explicitRequirementHint}>
+                    {EXPLICIT_REQUIREMENT_LABELS.CHECKIN.PHONE_HINT}
+                  </Text>
+                )}
+
+                {canCheckin && (
+                  <>
+                    <TouchableOpacity
+                      style={styles.actionButtonOutline}
+                      onPress={() => openBookingScanner("checkin")}
+                      accessibilityLabel="Scan assets to check in"
+                      accessibilityRole="button"
+                    >
+                      <Ionicons
+                        name="scan"
+                        size={18}
+                        color={colors.buttonSecondaryText}
+                      />
+                      <Text style={styles.actionButtonOutlineText}>
+                        Scan to Check In
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[
+                        styles.actionButtonOutline,
+                        selectMode === "checkin" &&
+                          styles.actionButtonOutlineActive,
+                      ]}
+                      onPress={() => {
+                        toggleSelectMode("checkin");
+                      }}
+                      accessibilityLabel={
+                        selectMode === "checkin"
+                          ? "Cancel selection"
+                          : "Select assets to check in"
+                      }
+                      accessibilityRole="button"
+                    >
+                      <Ionicons
+                        name={
+                          selectMode === "checkin"
+                            ? "close"
+                            : "checkbox-outline"
+                        }
+                        size={18}
+                        color={
+                          selectMode === "checkin"
+                            ? colors.error
+                            : colors.buttonSecondaryText
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.actionButtonOutlineText,
+                          selectMode === "checkin" && { color: colors.error },
+                        ]}
+                      >
+                        {selectMode === "checkin"
+                          ? "Cancel"
+                          : "Select to Check In"}
+                      </Text>
+                    </TouchableOpacity>
+                  </>
+                )}
+              </View>
+            )}
+
+            {/* Progressive check-out persists while reserved assets remain, even
+                after the booking has gone ONGOING (canPartialCheckout, not
+                canCheckout) so the user can keep taking the rest. Scanning is
+                the twin of "Scan to Check In" above: one asset at a time,
+                batched, submitted to the partial-checkout endpoint. */}
+            {canUseProgressiveCheckout && (
+              <TouchableOpacity
+                style={styles.actionButtonOutline}
+                onPress={() => openBookingScanner("checkout")}
+                accessibilityLabel="Scan assets to check out"
+                accessibilityRole="button"
+              >
+                <Ionicons
+                  name="scan"
+                  size={18}
+                  color={colors.buttonSecondaryText}
+                />
+                <Text style={styles.actionButtonOutlineText}>
+                  Scan to Check Out
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {canUseProgressiveCheckout && (
+              <TouchableOpacity
+                style={[
+                  styles.actionButtonOutline,
+                  selectMode === "checkout" && styles.actionButtonOutlineActive,
+                ]}
+                onPress={() => {
+                  toggleSelectMode("checkout");
+                }}
+                accessibilityLabel={
+                  selectMode === "checkout"
+                    ? "Cancel selection"
+                    : "Select assets to check out"
+                }
+                accessibilityRole="button"
+              >
+                <Ionicons
+                  name={
+                    selectMode === "checkout" ? "close" : "checkbox-outline"
+                  }
+                  size={18}
+                  color={
+                    selectMode === "checkout"
+                      ? colors.error
+                      : colors.buttonSecondaryText
+                  }
+                />
+                <Text
+                  style={[
+                    styles.actionButtonOutlineText,
+                    selectMode === "checkout" && { color: colors.error },
+                  ]}
+                >
+                  {selectMode === "checkout" ? "Cancel" : "Select to Check Out"}
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {/* Booking management: edit, lifecycle menu, add and remove items. */}
             {!["COMPLETE", "ARCHIVED", "CANCELLED"].includes(
               booking.status
             ) && (
@@ -2022,15 +2507,19 @@ function BookingDetailScreen({ id }: { id: string }) {
                       reserveBlockedReason ? styles.actionButtonDisabled : null,
                     ]}
                     // why: `disabled` is the real prop. Setting only
-                    // `accessibilityState={{ disabled }}` ALSO disables the
-                    // touchable — RN's `_createPressabilityConfig` falls back
-                    // to it — which silently made an onPress fallback here
-                    // unreachable. RN copies this prop back into
+                    // `accessibilityState={{ disabled }}` also disables the
+                    // touchable (RN's `_createPressabilityConfig` falls back
+                    // to it), so an onPress fallback here would never run.
+                    // RN copies this prop back into
                     // `accessibilityState`, so screen readers still announce
                     // the disabled state without setting it by hand.
                     disabled={!!reserveBlockedReason}
                     onPress={handleReserve}
-                    accessibilityLabel="Reserve this booking"
+                    accessibilityLabel={
+                      reservationIsRequest
+                        ? "Request a reservation for this booking"
+                        : "Reserve this booking"
+                    }
                     accessibilityHint={reserveBlockedReason ?? undefined}
                     accessibilityRole="button"
                   >
@@ -2039,15 +2528,17 @@ function BookingDetailScreen({ id }: { id: string }) {
                       size={18}
                       color={colors.primaryForeground}
                     />
-                    <Text style={styles.actionButtonText}>Reserve</Text>
+                    <Text style={styles.actionButtonText}>
+                      {reservationIsRequest ? "Request reservation" : "Reserve"}
+                    </Text>
                   </TouchableOpacity>
                 )}
               </View>
             )}
 
-            {/* More lifecycle actions (duplicate / archive / cancel / delete).
-                Shows for ANY status — including closed ones (Archive on
-                COMPLETE, Duplicate always) — gated by server-computed flags. */}
+            {/* More lifecycle actions (extend / duplicate / archive / cancel / delete).
+                Shows for any status, closed ones included (Archive on
+                COMPLETE, Duplicate always), gated by server-computed flags. */}
             {lifecycleActions.length > 0 && (
               <TouchableOpacity
                 style={styles.actionButtonOutline}
@@ -2067,15 +2558,7 @@ function BookingDetailScreen({ id }: { id: string }) {
             {canAddItems && (
               <TouchableOpacity
                 style={styles.actionButtonOutline}
-                onPress={() =>
-                  router.push(
-                    `/(tabs)/scanner?bookingId=${
-                      booking.id
-                    }&bookingName=${encodeURIComponent(
-                      booking.name
-                    )}&bookingAction=add`
-                  )
-                }
+                onPress={() => openBookingScanner("add")}
                 accessibilityLabel="Scan assets or kits to add to this booking"
                 accessibilityRole="button"
               >
@@ -2154,259 +2637,6 @@ function BookingDetailScreen({ id }: { id: string }) {
                   {selectMode === "remove" ? "Cancel" : "Select to Remove"}
                 </Text>
               </TouchableOpacity>
-            )}
-
-            {/* Full check-out is RESERVED-only (web parity); the loader's
-                canCheckout reflects that. It is hidden when the workspace
-                requires explicit check-out for this role, which leaves
-                "Select to Check Out" below as the way to check out.
-                Unassigned reservations don't hide it: handleCheckout names
-                them and asks before checking out. */}
-            {canCheckout && canQuickCheckout && (
-              <TouchableOpacity
-                style={styles.actionButton}
-                onPress={() => void handleCheckout()}
-                accessibilityLabel="Check out all assets in this booking"
-                accessibilityRole="button"
-              >
-                <Ionicons
-                  name="log-out-outline"
-                  size={18}
-                  color={colors.primaryForeground}
-                />
-                <Text style={styles.actionButtonText}>
-                  Check Out All Assets
-                </Text>
-              </TouchableOpacity>
-            )}
-
-            {/* The one line that says why the one-tap check-out is missing:
-                the workspace's rule for this role. The scan and select paths
-                below are how they check out. Same words as the web's settings
-                card, from @shelf/labels. */}
-            {canCheckout && !canQuickCheckout && (
-              <Text style={styles.explicitRequirementHint}>
-                {EXPLICIT_REQUIREMENT_LABELS.CHECKOUT.PHONE_HINT}
-              </Text>
-            )}
-
-            {/* Progressive check-out persists while reserved assets remain, even
-                after the booking has gone ONGOING (canPartialCheckout, not
-                canCheckout) so the user can keep taking the rest. Scanning is
-                the twin of "Scan to Check In" below: one asset at a time,
-                batched, submitted to the partial-checkout endpoint. */}
-            {canUseProgressiveCheckout && (
-              <TouchableOpacity
-                style={styles.actionButtonOutline}
-                onPress={() =>
-                  router.push(
-                    `/(tabs)/scanner?bookingId=${
-                      booking.id
-                    }&bookingName=${encodeURIComponent(
-                      booking.name
-                    )}&bookingAction=checkout`
-                  )
-                }
-                accessibilityLabel="Scan assets to check out"
-                accessibilityRole="button"
-              >
-                <Ionicons
-                  name="scan"
-                  size={18}
-                  color={colors.buttonSecondaryText}
-                />
-                <Text style={styles.actionButtonOutlineText}>
-                  Scan to Check Out
-                </Text>
-              </TouchableOpacity>
-            )}
-
-            {canUseProgressiveCheckout && (
-              <TouchableOpacity
-                style={[
-                  styles.actionButtonOutline,
-                  selectMode === "checkout" && styles.actionButtonOutlineActive,
-                ]}
-                onPress={() => {
-                  toggleSelectMode("checkout");
-                }}
-                accessibilityLabel={
-                  selectMode === "checkout"
-                    ? "Cancel selection"
-                    : "Select assets to check out"
-                }
-                accessibilityRole="button"
-              >
-                <Ionicons
-                  name={
-                    selectMode === "checkout" ? "close" : "checkbox-outline"
-                  }
-                  size={18}
-                  color={
-                    selectMode === "checkout"
-                      ? colors.error
-                      : colors.buttonSecondaryText
-                  }
-                />
-                <Text
-                  style={[
-                    styles.actionButtonOutlineText,
-                    selectMode === "checkout" && { color: colors.error },
-                  ]}
-                >
-                  {selectMode === "checkout" ? "Cancel" : "Select to Check Out"}
-                </Text>
-              </TouchableOpacity>
-            )}
-
-            {/* Book-by-model: a RESERVED booking with unfulfilled reservations
-                offers the fulfil-and-check-out SCANNER
-                (`bookingAction=fulfil`): it shows what's reserved, the
-                operator scans the physical units, and on submit the scanned
-                units are assigned AND the booking is checked out in one call
-                (`fulfilAndCheckOut`) — web parity with the web
-                `fulfil-and-checkout` scanner. The scan need not cover every
-                reserved unit; whatever it leaves unassigned stays open on the
-                booking, and the scanner confirms that before submitting.
-                Scan-first IS the point of book-by-model: reserve the count
-                now, scan the items when you grab them, no browse picker.
-                (Browse to Add above stays for hand-picking.) Gated on adding
-                items past DRAFT, like the add/browse affordances above: a
-                member who may not add items to a RESERVED booking cannot
-                complete the assign and check-out flow, so showing the CTA
-                would only lead to a rejected submit. */}
-            {booking.status === "RESERVED" &&
-              canAddItems &&
-              hasOutstandingModelRequests && (
-                <TouchableOpacity
-                  style={styles.actionButton}
-                  onPress={() =>
-                    router.push(
-                      `/(tabs)/scanner?bookingId=${
-                        booking.id
-                      }&bookingName=${encodeURIComponent(
-                        booking.name
-                      )}&bookingAction=fulfil`
-                    )
-                  }
-                  accessibilityLabel={`Scan to assign ${
-                    booking.outstandingModelUnitCount
-                  } reserved unit${
-                    booking.outstandingModelUnitCount === 1 ? "" : "s"
-                  } and check out`}
-                  accessibilityRole="button"
-                >
-                  <Ionicons
-                    name="scan"
-                    size={18}
-                    color={colors.primaryForeground}
-                  />
-                  <Text style={styles.actionButtonText}>
-                    Scan to assign & check out
-                  </Text>
-                </TouchableOpacity>
-              )}
-
-            {(canCheckin || canCheckinAll) && (
-              <View style={styles.checkinActions}>
-                {/* Quick "Check In All" is hidden when the workspace requires
-                    explicit check-in for this role — the scan/select paths
-                    below remain (they ARE explicit check-in). Mirrors web's
-                    CheckinDropdown, which offers this "Quick check-in" (full
-                    checkinBooking = return all remaining) on any ongoing
-                    booking, partial included — including one whose rows were
-                    all added after check-out, which the explicit paths below
-                    cannot act on because nothing on it ever left. */}
-                {canCheckinAll && (
-                  <TouchableOpacity
-                    style={styles.actionButton}
-                    onPress={handleFullCheckin}
-                    accessibilityLabel="Check in all assets"
-                    accessibilityRole="button"
-                  >
-                    <Ionicons
-                      name="log-in-outline"
-                      size={18}
-                      color={colors.primaryForeground}
-                    />
-                    <Text style={styles.actionButtonText}>Check In All</Text>
-                  </TouchableOpacity>
-                )}
-
-                {/* The check-in twin of the line above "Scan to Check Out". */}
-                {canCheckin && !canQuickCheckin && (
-                  <Text style={styles.explicitRequirementHint}>
-                    {EXPLICIT_REQUIREMENT_LABELS.CHECKIN.PHONE_HINT}
-                  </Text>
-                )}
-
-                {canCheckin && (
-                  <>
-                    <TouchableOpacity
-                      style={styles.actionButtonOutline}
-                      onPress={() =>
-                        router.push(
-                          `/(tabs)/scanner?bookingId=${
-                            booking.id
-                          }&bookingName=${encodeURIComponent(booking.name)}`
-                        )
-                      }
-                      accessibilityLabel="Scan assets to check in"
-                      accessibilityRole="button"
-                    >
-                      <Ionicons
-                        name="scan"
-                        size={18}
-                        color={colors.buttonSecondaryText}
-                      />
-                      <Text style={styles.actionButtonOutlineText}>
-                        Scan to Check In
-                      </Text>
-                    </TouchableOpacity>
-
-                    <TouchableOpacity
-                      style={[
-                        styles.actionButtonOutline,
-                        selectMode === "checkin" &&
-                          styles.actionButtonOutlineActive,
-                      ]}
-                      onPress={() => {
-                        toggleSelectMode("checkin");
-                      }}
-                      accessibilityLabel={
-                        selectMode === "checkin"
-                          ? "Cancel selection"
-                          : "Select assets to check in"
-                      }
-                      accessibilityRole="button"
-                    >
-                      <Ionicons
-                        name={
-                          selectMode === "checkin"
-                            ? "close"
-                            : "checkbox-outline"
-                        }
-                        size={18}
-                        color={
-                          selectMode === "checkin"
-                            ? colors.error
-                            : colors.buttonSecondaryText
-                        }
-                      />
-                      <Text
-                        style={[
-                          styles.actionButtonOutlineText,
-                          selectMode === "checkin" && { color: colors.error },
-                        ]}
-                      >
-                        {selectMode === "checkin"
-                          ? "Cancel"
-                          : "Select to Check In"}
-                      </Text>
-                    </TouchableOpacity>
-                  </>
-                )}
-              </View>
             )}
 
             {/* Reserved models (book-by-model): outstanding reservations that
@@ -2762,20 +2992,29 @@ function BookingDetailScreen({ id }: { id: string }) {
         />
       )}
 
+      <ConfirmDeleteSheet
+        visible={showDeleteSheet}
+        title="Delete booking"
+        message={DELETE_CONSEQUENCE_LABELS.BOOKING}
+        expected={booking.name}
+        isDeleting={isActioning}
+        onConfirm={(confirmation) => void performDelete(confirmation)}
+        onClose={() => setShowDeleteSheet(false)}
+      />
+      {bookingEnd && (
+        <ExtendBookingSheet
+          visible={showExtendSheet}
+          bookingName={booking.name}
+          currentEnd={bookingEnd}
+          timeZone={prefs.timeZone}
+          formatDateTime={formatDateTime}
+          onClose={() => setShowExtendSheet(false)}
+          onExtend={performExtend}
+        />
+      )}
       {/* "Where do the units come from?": asked once, at check-out, for pools
           kept at two or more locations. Stays open until the server accepts.
           Closing it during a partial check-out reopens the quantity picker. */}
-      {booking && (
-        <ConfirmDeleteSheet
-          visible={showDeleteSheet}
-          title="Delete booking"
-          message={DELETE_CONSEQUENCE_LABELS.BOOKING}
-          expected={booking.name}
-          isDeleting={isActioning}
-          onConfirm={(confirmation) => void performDelete(confirmation)}
-          onClose={() => setShowDeleteSheet(false)}
-        />
-      )}
       <CheckoutSourceSheet
         visible={sourcePrompt != null}
         questions={sourcePrompt?.questions ?? []}
@@ -2862,7 +3101,7 @@ const useStyles = createStyles((colors, shadows) => ({
     gap: spacing.md,
   },
   overlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     backgroundColor: colors.overlayDark,
     justifyContent: "center",
     alignItems: "center",

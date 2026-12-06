@@ -18,13 +18,16 @@ import {
 import { useHydrated } from "remix-utils/use-hydrated";
 import { AtomsResetHandler } from "~/atoms/atoms-reset-handler";
 import { feedbackModalOpenAtom } from "~/atoms/feedback";
+import { AssetImportNotice } from "~/components/assets/assets-index/asset-import-notice";
 import { ErrorContent } from "~/components/errors";
 
 import FeedbackModal from "~/components/feedback/feedback-modal";
+import { AssetImportCard } from "~/components/layout/asset-import-card";
 import {
   CommandPaletteButton,
   CommandPaletteRoot,
 } from "~/components/layout/command-palette";
+import { NewVersionPrompt } from "~/components/layout/new-version-prompt";
 import AppSidebar from "~/components/layout/sidebar/app-sidebar";
 import {
   SidebarInset,
@@ -41,8 +44,19 @@ import { MissingPaymentMethodBanner } from "~/components/subscription/missing-pa
 import { NoSubscription } from "~/components/subscription/no-subscription";
 import { UnpaidInvoiceBanner } from "~/components/subscription/unpaid-invoice-banner";
 import { config } from "~/config/shelf.config";
+import { useRememberListFilters } from "~/hooks/use-remembered-list-href";
+import { getActiveAssetImport } from "~/modules/asset-import/service.server";
+import type {
+  AssetImportNoticePayload,
+  AssetImportStatusPayload,
+} from "~/modules/asset-import/types";
+import {
+  isFullImportPayload,
+  shapeActiveImportForViewer,
+} from "~/modules/asset-import/viewer-payload";
 import { revokeAllSessions } from "~/modules/auth/service.server";
 import { getLegacyLoginDecisionForUser } from "~/modules/auth/sso-enforcement.server";
+import { getPendingApprovalCount } from "~/modules/booking/service.server";
 import { getBookingSettingsForOrganization } from "~/modules/booking-settings/service.server";
 import {
   getSelectedOrganization,
@@ -64,6 +78,7 @@ import { isLikeShelfError, makeShelfError, ShelfError } from "~/utils/error";
 import { isRouteError } from "~/utils/http";
 import { payload, error } from "~/utils/http.server";
 import { skipRevalidationOnClientViewChange } from "~/utils/list-view-params";
+import { Logger } from "~/utils/logger";
 import {
   PermissionAction,
   PermissionEntity,
@@ -237,13 +252,17 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
       });
     }
 
-    // The migration prompt is for members who may edit assets.
+    // The migration prompt is for members who may edit assets. The
+    // migration rewrites every asset at once, a bulk edit no workspace
+    // switch opens, so the matrix alone decides.
     const needsSequentialIdMigration =
       !currentOrganization.hasSequentialIdsMigrated &&
       (await hasPermission({
         organizationId,
         userId,
         roles: currentOrganizationUserRoles ?? [],
+        workspace: currentOrganization,
+        matrixOnly: true,
         entity: PermissionEntity.asset,
         action: PermissionAction.update,
       }));
@@ -258,19 +277,73 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
 
     // Run booking settings, working hours, and unread count in parallel —
     // all only depend on organizationId/userId which are available now.
-    const [bookingSettings, workingHours, unreadUpdatesCount] =
-      await Promise.all([
-        getBookingSettingsForOrganization(currentOrganization.id),
-        getWorkingHoursForOrganization(currentOrganization.id),
-        (() => {
-          // Same audience rule as the updates page (announcementRole), so the
-          // badge counts exactly what the list shows.
-          const userRole = announcementRole(currentOrganizationUserRoles);
-          return userRole
-            ? getUnreadCountForUser({ userId: authSession.userId, userRole })
-            : Promise.resolve(0);
-        })(),
-      ]);
+    // A failure here (e.g. the AssetImport table not migrated yet) must not
+    // take every page down: log it and show no import.
+    const activeAssetImportPromise: Promise<
+      AssetImportStatusPayload | AssetImportNoticePayload | null
+    > = hasPermission({
+      organizationId,
+      userId,
+      roles: currentOrganizationUserRoles ?? [],
+      // why: no workspace switch grants this action.
+      workspace: null,
+      entity: PermissionEntity.asset,
+      action: PermissionAction.import,
+    })
+      .then(async (canImport) =>
+        shapeActiveImportForViewer(
+          await getActiveAssetImport({
+            userId: authSession.userId,
+            organizationId: currentOrganization.id,
+          }),
+          canImport
+        )
+      )
+      .catch((cause: unknown) => {
+        Logger.error(
+          new ShelfError({
+            cause,
+            message: "Could not load the active asset import.",
+            label: "Asset Import",
+            shouldBeCaptured: true,
+          })
+        );
+        return null;
+      });
+    const bookingSettingsPromise = getBookingSettingsForOrganization(
+      currentOrganization.id
+    );
+    const [
+      bookingSettings,
+      workingHours,
+      unreadUpdatesCount,
+      activeAssetImport,
+      pendingApprovalCount,
+    ] = await Promise.all([
+      bookingSettingsPromise,
+      getWorkingHoursForOrganization(currentOrganization.id),
+      (() => {
+        // Same audience rule as the updates page (announcementRole), so the
+        // badge counts exactly what the list shows.
+        const userRole = announcementRole(currentOrganizationUserRoles);
+        return userRole
+          ? getUnreadCountForUser({ userId: authSession.userId, userRole })
+          : Promise.resolve(0);
+      })(),
+      // The import in flight (or just finished for the starter), shown by
+      // the floating card and the assets index notice.
+      activeAssetImportPromise,
+      // Reservation requests waiting for a decision, counted on the Bookings
+      // menu for the people who can decide them.
+      bookingSettingsPromise.then((settings) =>
+        getPendingApprovalCount({
+          organizationId,
+          userId,
+          roles: currentOrganizationUserRoles ?? [],
+          settings,
+        })
+      ),
+    ]);
 
     return data(
       payload({
@@ -278,6 +351,7 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
         organizations,
         currentOrganizationId: organizationId,
         bookingSettings,
+        pendingApprovalCount,
         workingHours,
         currentOrganization,
         currentOrganizationUserRoles,
@@ -291,6 +365,11 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
         canUseBookings: canUseBookings(currentOrganization),
         canUseAudits: canUseAudits(currentOrganization),
         unreadUpdatesCount,
+        // Explicit annotation keeps the loader's inferred type small.
+        activeAssetImport: activeAssetImport as
+          | AssetImportStatusPayload
+          | AssetImportNoticePayload
+          | null,
         hasUnpaidInvoice: user.hasUnpaidInvoice,
         warnForNoPaymentMethod: user.warnForNoPaymentMethod,
         needsSequentialIdMigration,
@@ -343,6 +422,7 @@ export const meta: MetaFunction<typeof loader> = ({ error }) => {
 
 export default function App() {
   useCrisp();
+  useRememberListFilters();
   const {
     disabledTeamOrg,
     hasUnpaidInvoice,
@@ -350,6 +430,7 @@ export default function App() {
     minimizedSidebar,
     needsSequentialIdMigration,
     currentOrganizationId,
+    activeAssetImport,
   } = useLoaderData<typeof loader>();
   const isHydrated = useHydrated();
   // Several authenticated routes (assets._index, kits._index, locations.*, …)
@@ -379,6 +460,7 @@ export default function App() {
         <AtomsResetHandler />
         <AppSidebar id="navigation" />
         <SidebarInset id="main-content" tabIndex={-1}>
+          <NewVersionPrompt />
           {warnForNoPaymentMethod ? <MissingPaymentMethodBanner /> : null}
           {hasUnpaidInvoice ? <UnpaidInvoiceBanner /> : null}
           {disabledTeamOrg ? (
@@ -411,10 +493,17 @@ export default function App() {
                   <SidebarTrigger />
                 </div>
               </header>
+              <AssetImportNotice activeAssetImport={activeAssetImport} />
               <Outlet />
             </>
           )}
           <Toaster />
+          {isFullImportPayload(activeAssetImport) ? (
+            <AssetImportCard
+              key={activeAssetImport.id}
+              initial={activeAssetImport}
+            />
+          ) : null}
 
           {/* Sequential ID Migration Modal */}
           {needsSequentialIdMigration ? (

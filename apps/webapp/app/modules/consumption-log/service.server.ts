@@ -2,18 +2,20 @@
  * ConsumptionLog Service
  *
  * Manages quantity-tracking operations for assets in Shelf.nu.
- * Handles creating consumption logs (CHECKOUT, RETURN, RESTOCK, ADJUSTMENT, LOSS),
- * querying paginated log history, computing available quantities, and adjusting
- * the total quantity of a quantity-tracked asset.
+ * Handles hand-out and return logs (CHECKOUT, RETURN), querying paginated log
+ * history, computing available quantities, and adjusting the total quantity
+ * of a quantity-tracked asset (RESTOCK, ADJUSTMENT, LOSS).
  *
- * Consumption logs are immutable audit records — they are never updated or deleted.
- * Direction (add/subtract) is determined by the category:
- *   - CHECKOUT / LOSS → subtract from available pool
- *   - RETURN → add back to available pool
- *   - RESTOCK / ADJUSTMENT → change total quantity
+ * Consumption logs are immutable audit records: they are never updated or deleted.
+ * Two kinds of row share the table:
+ *   - CHECKOUT / RETURN hand units to a custodian or booking and take them
+ *     back. They change availability, not stock (`stockChange` 0).
+ *   - Every other category changes stock at one place and is the stock
+ *     ledger, written by `recordStockChanges` in `./stock-ledger.server.ts`.
  *
- * @see {@link file://./quantity-lock.server.ts} — Row-level locking for concurrency
- * @see {@link file://../../../packages/database/prisma/schema.prisma} — ConsumptionLog model
+ * @see {@link file://./quantity-lock.server.ts} Row-level locking for concurrency
+ * @see {@link file://./stock-ledger.server.ts} The stock ledger writes
+ * @see {@link file://../../../packages/database/prisma/schema.prisma} ConsumptionLog model
  */
 
 import type { ConsumptionCategory, Prisma } from "@prisma/client";
@@ -32,7 +34,11 @@ import { recordEvent } from "~/modules/activity-event/service.server";
 // the cycle `consumption-log → availability.server → booking/service.server →
 // consumption-log`, which corrupts Vitest partial-mock bindings on
 // `createConsumptionLog` in the booking suite. See the leaf's header doc.
-import { assertAssetQuantityNotBelowReservations } from "~/modules/asset/availability-primitives.server";
+import {
+  assertAssetQuantityNotBelowReservations,
+  loggedUnitsByReservationRow,
+  reservedUnitsStillHeld,
+} from "~/modules/asset/availability-primitives.server";
 import {
   bookedOutFromSource,
   custodyFromSource,
@@ -48,11 +54,14 @@ import {
   loadCustodySources,
 } from "~/modules/asset/custody-source.server";
 import { assertStockNotBelowManualPlacements } from "~/modules/asset/placement-reconcile.server";
+import { createAssetLocationMoveNotes } from "~/modules/location-note/service.server";
 import { USER_NAME_SELECT } from "~/modules/user/fields";
 import { formatUnitCount } from "~/utils/asset-quantity";
 import type { ErrorLabel } from "~/utils/error";
 import { ShelfError } from "~/utils/error";
+import { Logger } from "~/utils/logger";
 import { lockAssetForQuantityUpdate } from "./quantity-lock.server";
+import { readStockState, recordStockChanges } from "./stock-ledger.server";
 
 const label: ErrorLabel = "Consumption Log";
 
@@ -64,8 +73,12 @@ const label: ErrorLabel = "Consumption Log";
 type CreateConsumptionLogArgs = {
   /** The asset this log entry belongs to */
   assetId: string;
-  /** The category/type of consumption event */
-  category: ConsumptionCategory;
+  /**
+   * A hand-out or a return: units change hands, the stock does not. Every
+   * other category changes stock and is written by `recordStockChanges`
+   * (`./stock-ledger.server.ts`), which records where the units went.
+   */
+  category: Extract<ConsumptionCategory, "CHECKOUT" | "RETURN">;
   /** The number of units involved (must be > 0) */
   quantity: number;
   /** The user performing the action */
@@ -103,10 +116,12 @@ type CreateConsumptionLogArgs = {
 };
 
 /**
- * Creates a new consumption log entry for a quantity-tracked asset.
+ * Creates a CHECKOUT or RETURN log entry for a quantity-tracked asset.
  *
- * The `quantity` field is always stored as a positive integer. The direction
- * (add or subtract) is inferred from the `category` by consuming code.
+ * The `quantity` field is always stored as a positive integer. The row's
+ * `stockChange` is 0: handing units to a custodian or a booking, or taking
+ * them back, leaves them in stock at the same place. Stock changes go
+ * through `recordStockChanges` instead.
  *
  * @param args - The log entry details
  * @returns The created ConsumptionLog record
@@ -148,6 +163,7 @@ export async function createConsumptionLog({
         bookingAssetId: bookingAssetId ?? null,
         custodianId: custodianId ?? null,
         locationId: locationId ?? null,
+        stockChange: 0,
       },
     });
   } catch (cause) {
@@ -329,13 +345,15 @@ export async function computeAvailableQuantity(
  * Available = Total - InCustody - Reserved
  *
  * Where Reserved = sum, across bookings with status RESERVED, ONGOING, or
- * OVERDUE, of each booking's *remaining* reserved quantity for this asset.
+ * OVERDUE, of each reservation row's *remaining* quantity for this asset.
+ * Logged units are attributed per row ({@link loggedUnitsByReservationRow}),
+ * so a return on one slice of a booking does not free its other slices.
  * Remaining is computed as `BookingAsset.quantity` minus any already-logged
  * disposition quantities (RETURN, CONSUME, LOSS, DAMAGE) from partial
  * check-ins — since Phase 3c partial check-in writes ConsumptionLog rows
  * without decrementing `BookingAsset.quantity`, the pivot stays at the
  * booked qty by design and we must subtract logged dispositions here.
- * Per-booking remaining is clamped at 0 as defence-in-depth.
+ * Per-row remaining is clamped at 0 as defence-in-depth.
  *
  * This is the booking-aware counterpart of {@link computeAvailableQuantity},
  * which only considers custody. Use this function when you need to know how
@@ -377,12 +395,20 @@ export async function computeBookingAvailableQuantity(
 
     /**
      * Fetch the reserved pivot rows for this asset across active bookings.
-     * We need individual rows (not an aggregate) so we can subtract the
-     * per-booking logged disposition quantities before summing.
+     * We need individual rows (not an aggregate) so we can subtract each
+     * row's own logged disposition quantities before summing.
      */
     const reservedRows = await db.bookingAsset.findMany({
       where: bookingAssetWhere,
-      select: { bookingId: true, assetId: true, quantity: true },
+      select: {
+        id: true,
+        bookingId: true,
+        assetId: true,
+        quantity: true,
+        assetKitId: true,
+        checkedOutAt: true,
+        checkedOutQuantity: true,
+      },
     });
 
     let reserved = 0;
@@ -391,7 +417,7 @@ export async function computeBookingAvailableQuantity(
       const bookingIds = reservedRows.map((r) => r.bookingId);
 
       /**
-       * Sum already-logged disposition quantities per booking for this
+       * Sum already-logged disposition quantities per slice for this
        * asset. Dispositions are terminal for reserved units:
        *   - RETURN   — unit came back to stock
        *   - CONSUME  — unit consumed (permanently out)
@@ -401,7 +427,7 @@ export async function computeBookingAvailableQuantity(
        * custody, not a reduction of the booking's reservation footprint.
        */
       const loggedGroups = await db.consumptionLog.groupBy({
-        by: ["bookingId"],
+        by: ["bookingAssetId", "bookingId", "assetId"],
         where: {
           assetId,
           bookingId: { in: bookingIds },
@@ -417,23 +443,24 @@ export async function computeBookingAvailableQuantity(
         _sum: { quantity: true },
       });
 
-      /** bookingId → total logged disposition quantity for this asset */
-      const loggedByBookingId = new Map<string, number>();
-      for (const group of loggedGroups) {
-        if (group.bookingId) {
-          loggedByBookingId.set(group.bookingId, group._sum.quantity ?? 0);
-        }
-      }
+      /**
+       * Per reservation row, so a unit logged on one slice of a booking is
+       * not also taken off the booking's other slices of this asset.
+       */
+      const loggedByRow = loggedUnitsByReservationRow(
+        reservedRows,
+        loggedGroups
+      );
 
       /**
        * For each active reservation, subtract the logged dispositions from
-       * the booked quantity. Clamp at 0 per row so an over-logged booking
-       * (should not happen, but defence-in-depth) can't push `reserved`
-       * negative and silently inflate availability elsewhere.
+       * the booked quantity. The result is never negative, and never below
+       * the units the row has out right now: a slice returned in full and
+       * checked out again still holds the units of its second trip.
        */
       for (const row of reservedRows) {
-        const logged = loggedByBookingId.get(row.bookingId) ?? 0;
-        const remaining = Math.max(0, row.quantity - logged);
+        const logged = loggedByRow.get(row) ?? 0;
+        const remaining = reservedUnitsStillHeld(row, logged);
         reserved += remaining;
       }
     }
@@ -627,6 +654,11 @@ export async function adjustQuantity({
       const multiSource = sources ? hasMultipleSources(sources.state) : false;
       let atLocationName: string | null = null;
       let existingPlacement: { id: string; quantity: number } | null = null;
+      /**
+       * Whether the write created or deleted the placement at `atLocationId`,
+       * i.e. whether it recorded an `ASSET_LOCATION_CHANGED` event.
+       */
+      let placementChange: "arrived" | "left" | null = null;
 
       if (atLocationId) {
         const location = await tx.location.findFirst({
@@ -755,6 +787,12 @@ export async function adjustQuantity({
           ? currentQuantity + quantity
           : currentQuantity - quantity;
 
+      /** The stock before any write, for the ledger rows in step 7. */
+      const stockBefore = await readStockState(tx, {
+        assetId,
+        organizationId,
+      });
+
       /** Step 6: Update the asset's quantity */
       const updatedAsset = await tx.asset.update({
         // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: `assetId` org-verified earlier in this transaction via the locked asset's organizationId guard
@@ -803,6 +841,7 @@ export async function adjustQuantity({
               },
               tx
             );
+            placementChange = "arrived";
           }
         } else if (existingPlacement) {
           const remaining = existingPlacement.quantity - quantity;
@@ -827,6 +866,7 @@ export async function adjustQuantity({
               },
               tx
             );
+            placementChange = "left";
           } else {
             await tx.assetLocation.update({
               // eslint-disable-next-line local-rules/require-org-scope-on-id-queries -- idor-safe: same provenance as the delete above
@@ -837,15 +877,27 @@ export async function adjustQuantity({
         }
       }
 
-      /** Step 7: Create an immutable audit log entry */
-      await createConsumptionLog({
-        assetId,
-        category,
-        quantity,
+      /**
+       * Step 7: Ledger rows, where the units actually arrived or left: the
+       * location when one was named, otherwise the unplaced units.
+       */
+      await recordStockChanges(tx, {
+        organizationId,
         userId,
-        locationId: atLocationId,
-        note,
-        tx,
+        changes: [
+          {
+            assetId,
+            before: stockBefore,
+            events: [
+              {
+                category,
+                change: direction === "add" ? quantity : -quantity,
+                locationId: atLocationId,
+                note,
+              },
+            ],
+          },
+        ],
       });
 
       /**
@@ -877,8 +929,58 @@ export async function adjustQuantity({
           locationName: atLocationName,
           multiSource,
         } satisfies AdjustmentLocationOutcome,
+        placementChange,
       };
     });
+
+    /**
+     * A placement the adjustment created or emptied is a move onto or off the
+     * location, so the location's activity log records it like any other
+     * `ASSET_LOCATION_CHANGED`. A pool at two or more locations already gets
+     * the "restocked / lost at L" line below, which names the same units, so
+     * it does not get a second one. Written after the commit; never throws.
+     */
+    if (
+      result.placementChange &&
+      result.location.locationId &&
+      !result.location.multiSource
+    ) {
+      // The adjustment is already saved: a failed lookup only loses the line.
+      const actor = await db.user
+        .findUnique({
+          where: { id: userId },
+          select: { id: true, ...USER_NAME_SELECT },
+        })
+        .catch((cause: unknown) => {
+          Logger.error(
+            new ShelfError({
+              cause,
+              message:
+                "Could not load the user for the location activity line.",
+              additionalData: { assetId, userId },
+              label,
+            })
+          );
+          return null;
+        });
+      const at = {
+        id: result.location.locationId,
+        name: result.location.locationName ?? "",
+      };
+      if (actor) {
+        await createAssetLocationMoveNotes({
+          moves: [
+            {
+              asset: result.asset,
+              from: result.placementChange === "left" ? at : null,
+              to: result.placementChange === "arrived" ? at : null,
+              quantity,
+            },
+          ],
+          actor,
+        });
+      }
+    }
 
     /**
      * The location's timeline records the restock or loss, for pools

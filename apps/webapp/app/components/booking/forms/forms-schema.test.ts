@@ -1,3 +1,4 @@
+import { BOOKING_RESERVE_BLOCKED_LABELS } from "@shelf/labels";
 import { addHours, addDays, subDays, addMinutes } from "date-fns";
 import { describe, it, expect, afterAll, beforeAll, vi } from "vitest";
 import { toIsoDateTimeToUserTimezone } from "~/utils/date-fns";
@@ -7,6 +8,8 @@ import {
   BookingFormSchema,
   DuplicateBookingSchema,
   ExtendBookingSchema,
+  getReserveStartBlockedReason,
+  getReserveStartBoundary,
 } from "./forms-schema";
 
 /**
@@ -78,7 +81,7 @@ describe("BookingFormSchema - time restrictions", () => {
 
       expect(result.success).toBe(false);
       if (!result.success) {
-        const errorMessages = result.error.errors.map((e) => e.message);
+        const errorMessages = result.error.issues.map((e) => e.message);
         expect(
           errorMessages.some((msg) => msg.includes("at least 24 hour"))
         ).toBe(true);
@@ -140,7 +143,7 @@ describe("BookingFormSchema - time restrictions", () => {
 
       expect(result.success).toBe(false);
       if (!result.success) {
-        const errorMessages = result.error.errors.map((e) => e.message);
+        const errorMessages = result.error.issues.map((e) => e.message);
         expect(
           errorMessages.some((msg) =>
             msg.includes("Booking duration cannot exceed 48 hours")
@@ -204,7 +207,7 @@ describe("BookingFormSchema - time restrictions", () => {
 
       expect(result.success).toBe(false);
       if (!result.success) {
-        const errorMessages = result.error.errors.map((e) => e.message);
+        const errorMessages = result.error.issues.map((e) => e.message);
         expect(
           errorMessages.some((msg) =>
             msg.includes("End date cannot be earlier than start date")
@@ -279,7 +282,7 @@ describe("ExtendBookingSchema - time restrictions", () => {
 
       expect(result.success).toBe(false);
       if (!result.success) {
-        const errorMessages = result.error.errors.map((e) => e.message);
+        const errorMessages = result.error.issues.map((e) => e.message);
         expect(
           errorMessages.some((msg) =>
             msg.includes("Booking duration cannot exceed 48 hours")
@@ -456,7 +459,7 @@ describe("BookingFormSchema - override timezone handling", () => {
 
     expect(result.success).toBe(false);
     if (!result.success) {
-      const errorMessages = result.error.errors.map((e) => e.message);
+      const errorMessages = result.error.issues.map((e) => e.message);
       expect(
         errorMessages.some((msg) => msg.toLowerCase().includes("closed"))
       ).toBe(true);
@@ -544,7 +547,7 @@ describe("BookingFormSchema - datetime-local wire string (1HC regression)", () =
     if (!result.success) {
       // Surface the actual messages so a regression is debuggable.
       // eslint-disable-next-line no-console
-      console.error("Unexpected validation failure", result.error.errors);
+      console.error("Unexpected validation failure", result.error.issues);
     }
     expect(result.success).toBe(true);
   });
@@ -575,7 +578,7 @@ describe("BookingFormSchema - datetime-local wire string (1HC regression)", () =
 
     expect(result.success).toBe(false);
     if (!result.success) {
-      const errorMessages = result.error.errors.map((e) => e.message);
+      const errorMessages = result.error.issues.map((e) => e.message);
       expect(
         errorMessages.some((msg) =>
           msg.toLowerCase().includes("must be in the future")
@@ -607,7 +610,7 @@ describe("BookingFormSchema - datetime-local wire string (1HC regression)", () =
 
     expect(result.success).toBe(false);
     if (!result.success) {
-      const errorMessages = result.error.errors.map((e) => e.message);
+      const errorMessages = result.error.issues.map((e) => e.message);
       expect(
         errorMessages.some((msg) =>
           msg.toLowerCase().includes("invalid date format")
@@ -665,7 +668,7 @@ describe("BookingFormSchema - datetime-local wire string (1HC regression)", () =
 
     if (!result.success) {
       // eslint-disable-next-line no-console
-      console.error("Working-hours rejection", result.error.errors);
+      console.error("Working-hours rejection", result.error.issues);
     }
     expect(result.success).toBe(true);
   });
@@ -711,7 +714,7 @@ describe("BookingFormSchema - datetime-local wire string (1HC regression)", () =
 
     expect(result.success).toBe(false);
     if (!result.success) {
-      const errorMessages = result.error.errors.map((e) => e.message);
+      const errorMessages = result.error.issues.map((e) => e.message);
       expect(
         errorMessages.some((msg) =>
           msg.toLowerCase().includes("must be between")
@@ -807,7 +810,7 @@ describe("DuplicateBookingSchema - date validation", () => {
 
       expect(result.success).toBe(false);
       if (!result.success) {
-        const errorMessages = result.error.errors.map((e) => e.message);
+        const errorMessages = result.error.issues.map((e) => e.message);
         expect(
           errorMessages.some((msg) => msg.includes("at least 24 hour"))
         ).toBe(true);
@@ -853,7 +856,7 @@ describe("DuplicateBookingSchema - date validation", () => {
 
       expect(result.success).toBe(false);
       if (!result.success) {
-        const errorMessages = result.error.errors.map((e) => e.message);
+        const errorMessages = result.error.issues.map((e) => e.message);
         expect(
           errorMessages.some((msg) => msg.toLowerCase().includes("closed"))
         ).toBe(true);
@@ -880,7 +883,7 @@ describe("DuplicateBookingSchema - date validation", () => {
 
       expect(result.success).toBe(false);
       if (!result.success) {
-        const errorMessages = result.error.errors.map((e) => e.message);
+        const errorMessages = result.error.issues.map((e) => e.message);
         expect(
           errorMessages.some((msg) => msg.includes("not a working day"))
         ).toBe(true);
@@ -932,7 +935,7 @@ describe("DuplicateBookingSchema - date validation", () => {
       if (!result.success) {
         // The cross-field issue must land on the endDate path with the exact
         // message the form uses — guarding the shared `crossFieldDateValidation`.
-        const endDateIssue = result.error.errors.find(
+        const endDateIssue = result.error.issues.find(
           (e) => e.path.join(".") === "endDate"
         );
         expect(endDateIssue?.message).toBe(
@@ -957,7 +960,7 @@ describe("DuplicateBookingSchema - date validation", () => {
 
       expect(baseResult.success).toBe(false);
       if (!baseResult.success) {
-        const errorMessages = baseResult.error.errors.map((e) => e.message);
+        const errorMessages = baseResult.error.issues.map((e) => e.message);
         expect(
           errorMessages.some((msg) =>
             msg.includes("Booking duration cannot exceed 48 hours")
@@ -1112,7 +1115,7 @@ describe("BookingFormSchema - pref timezone drives the stored UTC (config date f
     if (!result.success) {
       throw new Error(
         `Unexpected validation failure: ${JSON.stringify(
-          result.error.errors.map((e) => e.message)
+          result.error.issues.map((e) => e.message)
         )}`
       );
     }
@@ -1241,7 +1244,7 @@ describe("BookingFormSchema - near-future start, user west of UTC", () => {
 
   /** Messages for a failed parse, or [] when it succeeded. */
   function messages(result: ReturnType<typeof parseWith>) {
-    return result.success ? [] : result.error.errors.map((e) => e.message);
+    return result.success ? [] : result.error.issues.map((e) => e.message);
   }
 
   it("accepts a start 2 hours ahead when the user's own zone is used", () => {
@@ -1385,5 +1388,169 @@ describe("BookingFormSchema - custodian field", () => {
       result.success ||
         !result.error.issues.some((issue) => issue.path[0] === "custodian")
     ).toBe(true);
+  });
+});
+
+describe("getReserveStartBlockedReason", () => {
+  const NOW = new Date("2026-10-20T12:00:00Z");
+
+  beforeAll(() => {
+    // why: the rule compares against the current time, so pin it
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+
+  afterAll(() => {
+    vi.useRealTimers();
+  });
+
+  it("blocks a start that has already passed with the shared wording", () => {
+    expect(
+      getReserveStartBlockedReason({
+        startDate: addHours(NOW, -1),
+        bufferStartTime: 0,
+      })
+    ).toBe(BOOKING_RESERVE_BLOCKED_LABELS.START_PASSED);
+  });
+
+  it("blocks a passed start even when time limits are bypassed", () => {
+    expect(
+      getReserveStartBlockedReason({
+        startDate: addMinutes(NOW, -5),
+        bufferStartTime: 4,
+        bypassTimeLimits: true,
+      })
+    ).toBe(BOOKING_RESERVE_BLOCKED_LABELS.START_PASSED);
+  });
+
+  it("allows a future start", () => {
+    expect(
+      getReserveStartBlockedReason({
+        startDate: addHours(NOW, 1),
+        bufferStartTime: 0,
+      })
+    ).toBeNull();
+  });
+
+  it("blocks a future start inside the buffer with the buffer message", () => {
+    expect(
+      getReserveStartBlockedReason({
+        startDate: addHours(NOW, 1),
+        bufferStartTime: 2,
+      })
+    ).toBe(
+      "Start date must be at least 2 hours from now. Move it later to reserve."
+    );
+  });
+
+  it("ignores the buffer when time limits are bypassed", () => {
+    expect(
+      getReserveStartBlockedReason({
+        startDate: addHours(NOW, 1),
+        bufferStartTime: 2,
+        bypassTimeLimits: true,
+      })
+    ).toBeNull();
+  });
+
+  it("agrees with the form schema the server reserves with", () => {
+    const settings = {
+      bufferStartTime: 0,
+      tagsRequired: false,
+      maxBookingLength: null,
+      maxBookingLengthSkipClosedDays: false,
+    };
+    const startDate = addMinutes(NOW, -30);
+    const result = BookingFormSchema({
+      prefs: prefsFor("UTC"),
+      action: "reserve",
+      workingHours: null,
+      bookingSettings: settings,
+    }).safeParse({
+      name: "Camera kit",
+      custodian: JSON.stringify({ id: "tm-1", name: "Sam" }),
+      startDate: toIsoDateTimeToUserTimezone(startDate, "UTC").slice(0, 16),
+      endDate: toIsoDateTimeToUserTimezone(addDays(NOW, 1), "UTC").slice(0, 16),
+    });
+
+    expect(
+      !result.success &&
+        result.error.issues.some((issue) => issue.path[0] === "startDate")
+    ).toBe(true);
+    expect(
+      getReserveStartBlockedReason({ startDate, bufferStartTime: 0 })
+    ).not.toBeNull();
+  });
+
+  it("leaves an unparseable date to the field's own error", () => {
+    expect(
+      getReserveStartBlockedReason({
+        startDate: new Date("not a date"),
+        bufferStartTime: 0,
+      })
+    ).toBeNull();
+  });
+});
+
+describe("getReserveStartBoundary", () => {
+  const NOW = new Date("2026-10-20T12:00:00Z");
+
+  beforeAll(() => {
+    // why: the boundary is relative to the current time, so pin it
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+
+  afterAll(() => {
+    vi.useRealTimers();
+  });
+
+  it("is the buffer edge while the start is still clear of the buffer", () => {
+    expect(
+      getReserveStartBoundary({
+        startDate: addHours(NOW, 5),
+        bufferStartTime: 2,
+      })
+    ).toEqual(addHours(NOW, 3));
+  });
+
+  it("is the start itself once inside the buffer", () => {
+    expect(
+      getReserveStartBoundary({
+        startDate: addHours(NOW, 1),
+        bufferStartTime: 2,
+      })
+    ).toEqual(addHours(NOW, 1));
+  });
+
+  it("is the start itself without a buffer or when limits are bypassed", () => {
+    expect(
+      getReserveStartBoundary({
+        startDate: addHours(NOW, 5),
+        bufferStartTime: 0,
+      })
+    ).toEqual(addHours(NOW, 5));
+    expect(
+      getReserveStartBoundary({
+        startDate: addHours(NOW, 5),
+        bufferStartTime: 2,
+        bypassTimeLimits: true,
+      })
+    ).toEqual(addHours(NOW, 5));
+  });
+
+  it("is null once the start has passed or cannot be read", () => {
+    expect(
+      getReserveStartBoundary({
+        startDate: addMinutes(NOW, -1),
+        bufferStartTime: 0,
+      })
+    ).toBeNull();
+    expect(
+      getReserveStartBoundary({
+        startDate: new Date("not a date"),
+        bufferStartTime: 0,
+      })
+    ).toBeNull();
   });
 });

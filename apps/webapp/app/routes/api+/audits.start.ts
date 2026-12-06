@@ -3,17 +3,21 @@ import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { z } from "zod";
 
-import { db } from "~/database/db.server";
 import { resolveAssetIdsForBulkOperation } from "~/modules/asset/bulk-operations-helper.server";
+import { lastAuditDateAccessFor } from "~/modules/asset/last-audit-date-access.server";
+import { resolveBookableListScope } from "~/modules/asset/list-scope.server";
+import { custodySearchScopeFor } from "~/modules/asset/search-union.server";
 import { CurrentSearchParamsSchema } from "~/modules/asset/utils.server";
 import { getAssetIndexSettings } from "~/modules/asset-index-settings/service.server";
+import { resolveAssigneeUserIds } from "~/modules/audit/assignee-form";
+import { sendAuditAssignedEmails } from "~/modules/audit/assignment-emails.server";
 import { AUDIT_SCHEDULER_EVENTS_ENUM } from "~/modules/audit/constants";
+import type { AuditUnitScopeMeta } from "~/modules/audit/context-helpers.server";
 import {
   resolveAssetIdsForAudit,
   resolveAssetIdsForKitSelection,
   resolveAssetIdsForLocationSelection,
 } from "~/modules/audit/context-helpers.server";
-import { sendAuditAssignedEmail } from "~/modules/audit/email-helpers";
 import {
   createAuditSession,
   scheduleNextAuditJob,
@@ -29,7 +33,7 @@ import {
   PermissionEntity,
 } from "~/utils/permissions/permission.data";
 import { requirePermission } from "~/utils/roles.server";
-import { resolveUserDisplayName } from "~/utils/user";
+import { MAX_LIST_ITEMS } from "~/utils/zod";
 
 /**
  * Base schema with common audit fields shared across different entry points.
@@ -42,18 +46,12 @@ export const BaseAuditSchema = z.object({
     .max(1000, "Description must be 1000 characters or fewer")
     .optional(),
   dueDate: z.string().optional(),
-  assignee: z
-    .string()
-    .optional()
-    .transform((val) => {
-      if (!val) return undefined;
-      try {
-        const parsed = JSON.parse(val);
-        return parsed.userId;
-      } catch {
-        return val;
-      }
-    }),
+  // One `assignees[i]` entry per selected member, each a JSON blob from
+  // AuditTeamMemberSelector; resolved to user ids by resolveAssigneeUserIds.
+  assignees: z.array(z.string()).max(MAX_LIST_ITEMS).optional(),
+  // Singular field, still accepted from older clients; merged into the list
+  // by resolveAssigneeUserIds.
+  assignee: z.string().optional(),
 });
 
 /**
@@ -63,17 +61,17 @@ export const BaseAuditSchema = z.object({
  */
 export const StartAuditSchema = BaseAuditSchema.extend({
   // Asset IDs - required for bulk selection mode, optional for context mode
-  assetIds: z.array(z.string()).optional(),
+  assetIds: z.array(z.string()).max(MAX_LIST_ITEMS).optional(),
   // Context parameters - for starting audit from location/kit/user pages
   contextType: z.enum(["location", "kit", "user"]).optional(),
   contextId: z.string().optional(),
   contextName: z.string().optional(),
   // Location IDs - for the bulk "Create audit" action on the Locations index
   // (multi-select). May contain ALL_SELECTED_KEY when "select all" is active.
-  locationIds: z.array(z.string()).optional(),
+  locationIds: z.array(z.string()).max(MAX_LIST_ITEMS).optional(),
   // Kit IDs - for the bulk "Create audit" action on the Kits index
   // (multi-select). May contain ALL_SELECTED_KEY when "select all" is active.
-  kitIds: z.array(z.string()).optional(),
+  kitIds: z.array(z.string()).max(MAX_LIST_ITEMS).optional(),
   includeChildLocations: z.coerce.boolean().default(false),
 }).refine(
   (data) => {
@@ -101,7 +99,13 @@ export async function action({ request, context }: ActionFunctionArgs) {
   try {
     assertIsPost(request);
 
-    const { organizationId, canUseBarcodes, role } = await requirePermission({
+    const {
+      organizationId,
+      canUseBarcodes,
+      role,
+      access,
+      currentOrganization,
+    } = await requirePermission({
       userId,
       request,
       entity: PermissionEntity.audit,
@@ -115,6 +119,7 @@ export async function action({ request, context }: ActionFunctionArgs) {
       name,
       description,
       assetIds: directAssetIds,
+      assignees,
       assignee,
       contextType,
       contextId,
@@ -132,6 +137,8 @@ export async function action({ request, context }: ActionFunctionArgs) {
       directAssetIds && directAssetIds.includes(ALL_SELECTED_KEY);
 
     let assetIds: string[];
+    // Unit scope kept in the audit's `scopeMeta`; none for an audit of the index.
+    let unitScope: AuditUnitScopeMeta = null;
 
     // Resolve the acting user's timezone AT MOST ONCE. Both the select-all id
     // resolution and the due-date parse below can need it on the same submit;
@@ -150,20 +157,27 @@ export async function action({ request, context }: ActionFunctionArgs) {
       // Bulk "Create audit" from the Locations index (multi-select). Resolve
       // the union of assets across the selected locations server-side — handles
       // "select all" (honoring the list filter) and asserts explicit IDs.
-      assetIds = await resolveAssetIdsForLocationSelection({
+      const selection = await resolveAssetIdsForLocationSelection({
         organizationId,
         locationIds,
         currentSearchParams,
       });
+      assetIds = selection.assetIds;
+      // A location audit keeps its scope: quantity-tracked assets then expect
+      // only the units placed in the selected locations.
+      unitScope = { locationIds: selection.locationIds };
     } else if (contextType === "kit" && kitIds && kitIds.length > 0) {
       // Bulk "Create audit" from the Kits index (multi-select). Resolve the
       // union of assets across the selected kits server-side — handles "select
       // all" (honoring the list filter) and asserts explicit IDs.
-      assetIds = await resolveAssetIdsForKitSelection({
+      const selection = await resolveAssetIdsForKitSelection({
         organizationId,
         kitIds,
         currentSearchParams,
       });
+      assetIds = selection.assetIds;
+      // A kit audit expects only the units inside the selected kits.
+      unitScope = { kitIds: selection.kitIds };
     } else if (isSelectingAllAssets) {
       // When "Select All" is used, resolve IDs using bulk operation helper
       // which handles both simple and advanced filter modes
@@ -185,20 +199,30 @@ export async function action({ request, context }: ActionFunctionArgs) {
         currentSearchParams,
         settings,
         timeZone,
-        // Gated on `audit: create`, which neither BASE nor SELF_SERVICE holds —
-        // unlike `audits.add-assets`, which is `audit: update` and does narrow.
+        custodySearchScope: custodySearchScopeFor({
+          canSeeAllCustody: access.custody.seeAll,
+          userId,
+        }),
+        // Gated on `audit: create`, which neither BASE nor SELF_SERVICE holds,
+        // so the caller may pick any custodian in the workspace.
         allowedTeamMemberIds: "all",
+        lastAuditDateAccess: lastAuditDateAccessFor(
+          access,
+          currentOrganization
+        ),
+        bookableScope: resolveBookableListScope({ access, userId }),
       });
     } else {
       // Resolve asset IDs from either direct input or context
-      assetIds = await resolveAssetIdsForAudit({
+      // A location, kit or custody page gives the audit its unit scope.
+      ({ assetIds, unitScope } = await resolveAssetIdsForAudit({
         organizationId,
         directAssetIds,
         contextType,
         contextId,
         contextName,
         includeChildLocations,
-      });
+      }));
     }
 
     const sanitizedDescription = description?.trim() || undefined;
@@ -228,77 +252,27 @@ export async function action({ request, context }: ActionFunctionArgs) {
       });
     }
 
+    const assigneeIds = resolveAssigneeUserIds(assignees, assignee);
+
     const { session } = await createAuditSession({
       name,
       description: sanitizedDescription,
       assetIds,
       organizationId,
       createdById: userId,
-      assignee,
+      assigneeIds,
       dueDate: dueDateUTC,
+      scopeMeta: unitScope,
     });
 
-    // Send email notification if audit is assigned to someone other than the creator
-    if (assignee && assignee !== userId) {
-      // Fetch full audit details for email. Scope by organizationId for
-      // defense-in-depth even though session was just created for this org.
-      const auditForEmail = await db.auditSession.findFirst({
-        where: { id: session.id, organizationId },
-        include: {
-          createdBy: {
-            select: {
-              firstName: true,
-              lastName: true,
-              displayName: true,
-            },
-          },
-          organization: {
-            include: {
-              owner: {
-                select: { email: true },
-              },
-            },
-          },
-          _count: {
-            select: { assets: true },
-          },
-          assignments: {
-            include: {
-              user: {
-                select: {
-                  email: true,
-                  firstName: true,
-                  lastName: true,
-                  displayName: true,
-                },
-              },
-            },
-          },
-        },
-      });
-
-      if (auditForEmail) {
-        const assigneeUser = auditForEmail.assignments.find(
-          (a: { userId: string }) => a.userId === assignee
-        );
-
-        if (assigneeUser?.user.email) {
-          const assigneeName =
-            resolveUserDisplayName(assigneeUser.user) || "Unknown User";
-
-          // Send async email (don't await to avoid blocking response).
-          // `assignee` is the recipient user id — plumbed so the email helper
-          // can resolve the assignee's own date/time format preferences.
-          void sendAuditAssignedEmail({
-            audit: auditForEmail,
-            assigneeEmail: assigneeUser.user.email,
-            assigneeName,
-            assigneeUserId: assignee,
-            hints,
-          });
-        }
-      }
-    }
+    // Everyone assigned other than the creator gets the assignment email.
+    // Fire-and-forget: the helper logs its own failures.
+    void sendAuditAssignedEmails({
+      auditId: session.id,
+      organizationId,
+      recipientUserIds: assigneeIds.filter((id) => id !== userId),
+      hints,
+    });
 
     // Schedule reminders if due date is set
     if (session.dueDate && session.dueDate > new Date()) {
@@ -352,9 +326,10 @@ export async function action({ request, context }: ActionFunctionArgs) {
       }
     }
 
-    // If assigned to someone else, redirect to overview page
-    // If assigned to self or no assignee, redirect to scan page
-    const isAssignedToOther = assignee && assignee !== userId;
+    // Creator among the assignees (or nobody assigned): straight to the scanner.
+    // Assigned only to other people: the overview, so the creator can watch.
+    const isAssignedToOther =
+      assigneeIds.length > 0 && !assigneeIds.includes(userId);
     const redirectPath = isAssignedToOther ? "overview" : "scan";
 
     return data(
